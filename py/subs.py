@@ -641,6 +641,8 @@ def make_outdir(video: Path, out, cfg):
         candidates.append(Path.cwd() / "subs-output" / stem)
     except OSError:
         pass
+    # 插件自己所在的目录永远跟着仓库走，沙箱里也能写
+    candidates.append(Path(__file__).resolve().parent.parent / "subs-output" / stem)
     candidates.append(Path.home() / ".dsh" / "subs-output" / stem)
     candidates.append(Path.home() / "subs-output" / stem)
     try:
