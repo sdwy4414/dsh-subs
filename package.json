@@ -1,75 +1,75 @@
 {
-    "name":  "dsh-subs",
-    "version":  "0.1.0",
-    "description":  "Video subtitles for DSH: read embedded subtitle tracks, transcribe the audio, OCR burned-in text, and translate into a bilingual SRT — all local, only text reaches the model.",
-    "type":  "module",
-    "main":  "lib/index.js",
-    "exports":  {
-                    ".":  "./lib/index.js",
-                    "./locale/*.json":  "./locale/*.json",
-                    "./icon":  "./icon.svg",
-                    "./package.json":  "./package.json",
-                    "./client":  "./lib/client.js"
-                },
-    "files":  [
-                  "lib",
-                  "py",
-                  "skills",
-                  "locale",
-                  "docs",
-                  "scripts",
-                  "CHANGELOG.md",
-                  "icon.svg",
-                  "cordis.patch.yml",
-                  "README.md",
-                  "LICENSE"
-              ],
-    "dsh":  {
-                "bundle":  {
-                               "patch":  "./cordis.patch.yml"
-                           },
-                "minVersion":  "0.2.0",
-                "client":  {
-                               "platform":  "web",
-                               "immediately":  true,
-                               "inject":  [
-                                              "@deepseek-ai/dsh-client-locale",
-                                              "@deepseek-ai/dsh-client-ui-renderer",
-                                              "@deepseek-ai/dsh-client-ui-layout",
-                                              "@deepseek-ai/dsh-client-ui-sidebar",
-                                              "@deepseek-ai/dsh-client-ui-slots"
-                                          ]
-                           }
-            },
-    "engines":  {
-                    "node":  "\u003e=20",
-                    "dsh":  "\u003e=0.2.0"
-                },
-    "keywords":  [
-                     "dsh",
-                     "dsh-plugin",
-                     "video",
-                     "subtitle",
-                     "srt",
-                     "ocr",
-                     "whisper",
-                     "translate"
-                 ],
-    "license":  "MIT",
-    "repository":  {
-                       "type":  "git",
-                       "url":  "git+https://github.com/USERNAME/dsh-subs.git"
-                   },
-    "homepage":  "https://github.com/USERNAME/dsh-subs#readme",
-    "bugs":  {
-                 "url":  "https://github.com/USERNAME/dsh-subs/issues"
-             },
-    "author":  "dsh-subs contributors",
-    "scripts":  {
-                    "test":  "node test/apply.mjs",
-                    "pack":  "python scripts/pack.py"
-                },
-    "directories":  {
-                        "doc":  "docs"
-                    }
+  "name": "dsh-subs",
+  "version": "0.1.0",
+  "description": "Video subtitles for DSH: read embedded subtitle tracks, transcribe the audio, OCR burned-in text, and translate into a bilingual SRT — all local, only text reaches the model.",
+  "type": "module",
+  "main": "lib/index.js",
+  "exports": {
+    ".": "./lib/index.js",
+    "./locale/*.json": "./locale/*.json",
+    "./icon": "./icon.svg",
+    "./package.json": "./package.json",
+    "./client": "./lib/client.js"
+  },
+  "files": [
+    "lib",
+    "py",
+    "skills",
+    "locale",
+    "docs",
+    "scripts",
+    "CHANGELOG.md",
+    "icon.svg",
+    "cordis.patch.yml",
+    "README.md",
+    "LICENSE"
+  ],
+  "dsh": {
+    "bundle": {
+      "patch": "./cordis.patch.yml"
+    },
+    "minVersion": "0.2.0",
+    "client": {
+      "platform": "web",
+      "immediately": true,
+      "inject": [
+        "@deepseek-ai/dsh-client-locale",
+        "@deepseek-ai/dsh-client-ui-renderer",
+        "@deepseek-ai/dsh-client-ui-layout",
+        "@deepseek-ai/dsh-client-ui-sidebar",
+        "@deepseek-ai/dsh-client-ui-slots"
+      ]
+    }
+  },
+  "engines": {
+    "node": ">=20",
+    "dsh": ">=0.2.0"
+  },
+  "keywords": [
+    "dsh",
+    "dsh-plugin",
+    "video",
+    "subtitle",
+    "srt",
+    "ocr",
+    "whisper",
+    "translate"
+  ],
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/sdwy4414/dsh-subs.git"
+  },
+  "homepage": "https://github.com/sdwy4414/dsh-subs#readme",
+  "bugs": {
+    "url": "https://github.com/sdwy4414/dsh-subs/issues"
+  },
+  "author": "sdwy4414",
+  "scripts": {
+    "test": "node test/apply.mjs",
+    "pack": "python scripts/pack.py"
+  },
+  "directories": {
+    "doc": "docs"
+  }
 }
