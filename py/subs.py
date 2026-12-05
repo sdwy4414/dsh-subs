@@ -755,7 +755,7 @@ def main(argv=None):
     ap.add_argument("--cookies", default=None, help="yt-dlp 用的 cookies.txt 路径（B 站 1080p 需要登录）")
     ap.add_argument("--cookies-browser", default=None, help="直接从浏览器读 cookie：edge / chrome / firefox")
     ap.add_argument("--max-height", type=int, default=1080, help="下载画质上限，例如 720 / 1080")
-    ap.add_argument("--proxy", default=None, help="下载走代理时填，例如 http://127.0.0.1:7890")
+    ap.add_argument("--proxy", default=None, help="下载走代理时填，形如 http://localhost:PORT")
     ap.add_argument("--deliver", default="srt", help="交付形态：srt|soft|hard|soft+hard")
     ap.add_argument("--model-root", default=None)
     ap.add_argument("--out-dir", default=None, help="输出根目录，写在视频旁边失败时退到这里")
