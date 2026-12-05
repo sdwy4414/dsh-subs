@@ -1,0 +1,7 @@
+{
+  "meta": {
+    "title": "视频字幕",
+    "description": "把本地视频读成字幕——内嵌字幕轨、语音转写、或画面硬字幕 OCR——再翻成双语 SRT。进模型的只有文字。",
+    "detail": "docs/DETAIL.md"
+  }
+}

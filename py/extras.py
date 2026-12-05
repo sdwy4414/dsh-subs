@@ -1,0 +1,331 @@
+# -*- coding: utf-8 -*-
+"""extras.py — 字幕带的自动检测、格式转换/平移/合并、压片、网上下载、实时字幕、人声分离。
+
+主流程留在 subs.py 里；这里只放"可选的第二条腿"：
+凡是需要外部程序（yt-dlp / demucs / soundcard）的能力，缺依赖时给一条能照着做的报错，
+不静默降级，也不偷偷装东西。
+"""
+import json
+import re
+import shutil
+import subprocess
+import sys
+from pathlib import Path
+
+TS = re.compile(r"(\d+):(\d\d):(\d\d)[,.](\d\d\d)")
+
+
+def log(*a):
+    print(*a, file=sys.stderr, flush=True)
+
+
+def run(cmd, timeout=3600):
+    p = subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=timeout)
+    if p.returncode != 0:
+        raise RuntimeError("%s\n%s" % (Path(str(cmd[0])).name, (p.stderr or "")[-800:]))
+    return p
+
+
+# ---------------- 字幕带自动检测 ----------------
+def detect_band(subs, video: Path, out_tmp: Path, samples=6):
+    """抽若干帧做一次文字检测，按 y 位置加权聚类，找出字幕带所在高度。"""
+    import cv2
+    import numpy as np
+
+    dur = subs.probe(video)["duration"] or 0
+    ratios = [0.12, 0.28, 0.44, 0.60, 0.76, 0.90][:samples]
+    ys, ws, heights = [], [], []
+    tmp = out_tmp
+    tmp.mkdir(parents=True, exist_ok=True)
+    for i, r in enumerate(ratios):
+        at = max(0.0, dur * r)
+        shot = tmp / ("band_%d.jpg" % i)
+        subs.run([subs.ffmpeg_exe({}), "-hide_banner", "-loglevel", "error", "-y",
+                  "-ss", "%.2f" % at, "-i", str(video), "-frames:v", "1",
+                  "-vf", "scale=960:-2", "-q:v", "2", str(shot)])
+        img = cv2.imread(str(shot))
+        shot.unlink(missing_ok=True)
+        if img is None:
+            continue
+        boxes, _ = subs._det().text_det(img)
+        if boxes is None:
+            continue
+        h_img = img.shape[0]
+        for b in boxes:
+            h = float(b[:, 1].max() - b[:, 1].min())
+            w = float(b[:, 0].max() - b[:, 0].min())
+            if h < h_img * 0.025 or w < h * 1.2:
+                continue  # 太小、太窄的当噪声
+            cy = float((b[:, 1].min() + b[:, 1].max()) / 2) / h_img
+            ys.append(cy)
+            ws.append(w)
+            heights.append(h / h_img)
+    if not ys:
+        return {"ok": False, "reason": "no-text-detected"}
+
+    hist, edges = np.histogram(ys, bins=20, range=(0.0, 1.0), weights=ws)
+    k = int(hist.argmax())
+    center = float((edges[k] + edges[k + 1]) / 2)
+    half = max(0.06, float(np.mean(heights)) * 1.6)
+    y0 = max(0.0, center - half)
+    y1 = min(1.0, center + half)
+    return {"ok": True, "band": [round(y0, 3), round(y1, 3)], "boxes": len(ys),
+            "confidence": round(float(hist[k] / max(1e-6, hist.sum())), 2)}
+
+
+# ---------------- 格式转换 / 平移 / 合并 ----------------
+def _parse_srt(path: Path):
+    cues = []
+    text = path.read_text(encoding="utf-8", errors="replace").replace("\r\n", "\n")
+    for block in re.split(r"\n\s*\n", text.strip()):
+        lines = [l for l in block.split("\n") if l.strip()]
+        if len(lines) < 2:
+            continue
+        head = next((i for i, l in enumerate(lines) if "-->" in l), -1)
+        if head < 0:
+            continue
+        m = TS.findall(lines[head])
+        if len(m) < 2:
+            continue
+        a, b = m[0], m[1]
+        s = int(a[0]) * 3600 + int(a[1]) * 60 + int(a[2]) + int(a[3]) / 1000
+        e = int(b[0]) * 3600 + int(b[1]) * 60 + int(b[2]) + int(b[3]) / 1000
+        cues.append((s, e, "\n".join(lines[head + 1:]).strip()))
+    return cues
+
+
+def _fmt(t, comma=True):
+    t = max(0.0, t)
+    h, m, s = int(t // 3600), int(t % 3600 // 60), int(t % 60)
+    ms = int(round((t - int(t)) * 1000))
+    return "%02d:%02d:%02d%s%03d" % (h, m, s, "," if comma else ".", ms)
+
+
+def to_srt(cues):
+    return "\n".join("%d\n%s --> %s\n%s\n" % (i, _fmt(s), _fmt(e), t)
+                     for i, (s, e, t) in enumerate(cues, 1))
+
+
+def to_vtt(cues):
+    body = "\n".join("%s --> %s\n%s" % (_fmt(s, False), _fmt(e, False), t) for s, e, t in cues)
+    return "WEBVTT\n\n" + body + "\n"
+
+
+def to_ass(cues, title="dsh-subs"):
+    def ts(t):
+        cs = int(round((t - int(t)) * 100))
+        return "%d:%02d:%02d.%02d" % (int(t // 3600), int(t % 3600 // 60), int(t % 60), cs)
+
+    head = ("[Script Info]\nScriptType: v4.00+\nPlayResX: 1920\nPlayResY: 1080\n\n"
+            "[V4+ Styles]\n"
+            "Format: Name, Fontname, Fontsize, PrimaryColour, OutlineColour, BackColour, Bold, Italic, "
+            "BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding\n"
+            "Style: Default,Arial,54,&H00FFFFFF,&H00000000,&H80000000,0,0,1,3,1,2,60,60,48,1\n\n"
+            "[Events]\nFormat: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text\n")
+    rows = []
+    for s, e, t in cues:
+        rows.append("Dialogue: 0,%s,%s,Default,,0,0,0,,%s" % (ts(s), ts(e), t.replace("\n", "\\N")))
+    return head + "\n".join(rows) + "\n"
+
+
+def do_convert(srt: Path, out: Path | None, to: str):
+    cues = _parse_srt(srt)
+    to = to.lower()
+    if to == "srt":
+        text = to_srt(cues)
+    elif to == "vtt":
+        text = to_vtt(cues)
+    elif to == "ass":
+        text = to_ass(cues)
+    else:
+        raise RuntimeError("unsupported format: %s (srt|vtt|ass)" % to)
+    dst = out or srt.with_suffix("." + to)
+    dst.write_text(text, encoding="utf-8")
+    return {"status": "applied", "out": str(dst), "cues": len(cues), "format": to}
+
+
+def do_shift(srt: Path, by: float, out: Path | None):
+    cues = _parse_srt(srt)
+    moved = [(max(0.0, s + by), max(0.0, e + by), t) for s, e, t in cues]
+    dst = out or srt.with_name(srt.stem + ".shift.srt")
+    dst.write_text(to_srt(moved), encoding="utf-8")
+    return {"status": "applied", "out": str(dst), "cues": len(moved), "by": by}
+
+
+def do_merge(paths, out: Path):
+    cues = []
+    for p in paths:
+        cues += _parse_srt(Path(p))
+    cues.sort(key=lambda c: c[0])
+    out.parent.mkdir(parents=True, exist_ok=True)
+    out.write_text(to_srt(cues), encoding="utf-8")
+    return {"status": "applied", "out": str(out), "cues": len(cues), "inputs": [str(p) for p in paths]}
+
+
+# ---------------- 压片 ----------------
+def do_mux(subs, video: Path, srt: Path, out: Path, hard: bool, lang="chi", font_dir=None):
+    """soft：把字幕作为软轨塞进 mp4；hard：烧进画面（画质有损）。"""
+    out.parent.mkdir(parents=True, exist_ok=True)
+    if hard:
+        srt_arg = str(srt).replace("\\", "/").replace(":", "\\:")
+        vf = "subtitles='%s'" % srt_arg
+        if font_dir:
+            vf += ":fontsdir='%s'" % str(font_dir).replace("\\", "/").replace(":", "\\:")
+        cmd = [subs.ffmpeg_exe({}), "-hide_banner", "-loglevel", "error", "-y", "-i", str(video),
+               "-vf", vf, "-c:v", "libx264", "-crf", "20", "-preset", "veryfast",
+               "-c:a", "copy", "-movflags", "+faststart", str(out)]
+    else:
+        cmd = [subs.ffmpeg_exe({}), "-hide_banner", "-loglevel", "error", "-y", "-i", str(video),
+               "-i", str(srt), "-map", "0", "-map", "1", "-c", "copy",
+               "-c:s", "mov_text", "-metadata:s:s:0", "language=%s" % lang, str(out)]
+    subs.run(cmd)
+    return {"status": "applied", "out": str(out), "hard": bool(hard),
+            "bytes": out.stat().st_size if out.exists() else 0}
+
+
+# ---------------- 网上下载（可选，需要 yt-dlp） ----------------
+def _ytdlp(cfg):
+    """返回命令前缀：可执行文件，或者当前解释器加模块名。
+
+    pip 装到本插件用的那个环境里时，Scripts 目录常常不在 PATH 上，
+    所以这里按「配置 → PATH → 解释器同级 → python -m」逐级找。
+    """
+    cand = cfg.get("ytdlpPath")
+    if cand and Path(cand).exists():
+        return [str(cand)]
+    for name in ("yt-dlp", "yt-dlp.exe"):
+        hit = shutil.which(name)
+        if hit:
+            return [hit]
+    same_dir = Path(sys.executable).parent / "yt-dlp.exe"
+    if same_dir.exists():
+        return [str(same_dir)]
+    try:
+        import yt_dlp  # noqa: F401
+        return [sys.executable, "-m", "yt_dlp"]
+    except Exception:
+        pass
+    raise RuntimeError("没找到 yt-dlp。安装：winget install --id yt-dlp.yt-dlp -e，"
+                       "或用本插件的解释器装：python -m pip install yt-dlp；也可用 config.ytdlpPath 指定路径。")
+
+
+def do_fetch(url: str, outdir: Path, subs_langs="zh-Hans,zh-CN,ai-zh,zh,en", cfg=None,
+             cookies=None, max_height=1080, proxy=None):
+    """B 站优先：先试 CC 字幕（有就 0 成本），再退回本地转写。带断点续传。"""
+    cfg = cfg or {}
+    exe = _ytdlp(cfg)
+    outdir.mkdir(parents=True, exist_ok=True)
+    tmpl = str(outdir / "%(title).80s.%(ext)s")
+    h = int(max_height or 1080)
+    fmt = "bv*[height<=%d]+ba/b[height<=%d]/b" % (h, h)
+    cmd = list(exe) + ["-c", "--no-playlist", "-f", fmt, "--merge-output-format", "mp4",
+           "--write-subs", "--write-auto-subs", "--sub-langs", subs_langs,
+           "--convert-subs", "srt", "-o", tmpl]
+    browser = cfg.get("cookiesBrowser")
+    if browser:
+        cmd += ["--cookies-from-browser", str(browser)]
+    elif cookies:
+        cmd += ["--cookies", str(cookies)]
+    if proxy:
+        cmd += ["--proxy", str(proxy)]
+    if "bilibili" in url or "b23.tv" in url:
+        cmd += ["--referer", "https://www.bilibili.com/"]
+    # yt-dlp 合并音视频要用 ffmpeg；插件自带的那个二进制不在 PATH 上，得显式告诉它
+    ff = cfg.get("ffmpegPath")
+    if not ff:
+        try:
+            import imageio_ffmpeg
+            ff = imageio_ffmpeg.get_ffmpeg_exe()
+        except Exception:
+            ff = None
+    if ff:
+        cmd += ["--ffmpeg-location", str(ff)]  # 直接指到可执行文件，老版本只认目录会静默跳过合并
+    cmd.append(url)
+    log("[fetch] yt-dlp:", " ".join(exe), "| height<=", h)
+    try:
+        run(cmd, timeout=10800)
+    except RuntimeError as exc:
+        msg = str(exc)
+        if ("cookie" in msg.lower()) and (cfg.get("cookiesBrowser") or cookies):
+            # 浏览器正在运行会锁住 cookie 库；退回匿名下载，至少把片子拿到
+            log("[fetch] cookie 读取失败，改走匿名下载:", msg.splitlines()[-1][:160])
+            bare = [c for c in cmd if c not in ("--cookies-from-browser",)]
+            cleaned = []
+            skip = False
+            for c in cmd:
+                if skip:
+                    skip = False
+                    continue
+                if c in ("--cookies-from-browser", "--cookies"):
+                    skip = True
+                    continue
+                cleaned.append(c)
+            run(cleaned, timeout=10800)
+        else:
+            raise
+    vids = sorted(outdir.glob("*.mp4"), key=lambda p: p.stat().st_mtime, reverse=True)
+    srts = sorted(outdir.glob("*.srt"), key=lambda p: p.stat().st_mtime, reverse=True)
+    return {"status": "applied",
+            "video": str(vids[0]) if vids else None,
+            "subtitle": str(srts[0]) if srts else None,
+            "ytdlp": " ".join(exe),
+            "note": "有 subtitle 就直接用，不用转写；没有就退回 ASR/OCR。"}
+
+
+# ---------------- 实时字幕（可选，需要 soundcard） ----------------
+def do_live(cfg, lang, seconds, model_name, out: Path | None):
+    try:
+        import soundcard as sc
+    except Exception:
+        raise RuntimeError("实时字幕需要 soundcard：python -m pip install soundcard。"
+                           "装好后在面板里开启「实时字幕」再点开始。")
+    import numpy as np
+    from faster_whisper import WhisperModel
+
+    root = cfg.get("modelRoot")
+    model = WhisperModel(model_name or cfg.get("whisperModel") or "small", device="cpu",
+                         compute_type="int8", download_root=root)
+    spk = sc.get_microphone(id=str(sc.default_speaker().name), include_loopback=True)
+    sr = 16000
+    step = 1.0
+    window = 6.0
+    buf = np.zeros(0, dtype=np.float32)
+    lines = []
+    with spk.recorder(samplerate=sr) as rec:
+        import time
+        t0 = time.time()
+        while time.time() - t0 < seconds:
+            chunk = rec.record(numframes=int(sr * step))
+            if chunk.ndim > 1:
+                chunk = chunk.mean(axis=1)
+            buf = np.concatenate([buf, chunk.astype(np.float32)])
+            if len(buf) < sr * 2:
+                continue
+            seg, _info = model.transcribe(buf[-int(sr * window):],
+                                          language=None if lang in (None, "", "auto") else lang,
+                                          vad_filter=True, beam_size=1)
+            txt = " ".join(s.text.strip() for s in seg).strip()
+            if txt:
+                stamp = time.time() - t0
+                lines.append({"at": round(stamp, 1), "text": txt})
+                print("##PROGRESS## " + json.dumps({"stage": "live", "done": round(stamp, 1),
+                                                    "total": seconds, "text": txt}, ensure_ascii=False),
+                      file=sys.stderr, flush=True)
+    if out:
+        out.write_text(to_srt([(l["at"], l["at"] + 3.0, l["text"]) for l in lines]), encoding="utf-8")
+    return {"status": "applied", "lines": len(lines), "seconds": seconds, "out": str(out) if out else None}
+
+
+# ---------------- 人声分离（可选，需要 demucs） ----------------
+def separate_vocals(subs, video: Path, od: Path):
+    exe = shutil.which("demucs") or shutil.which("demucs.exe")
+    if not exe:
+        raise RuntimeError("人声分离需要 demucs（会拉 torch，体积大）："
+                           "python -m pip install demucs。装完在面板勾「人声分离」再来。")
+    sub = od / "separation"
+    sub.mkdir(parents=True, exist_ok=True)
+    run([exe, "--two-stems", "vocals", "-n", "htdemucs", "-o", str(sub), str(video)], timeout=7200)
+    hits = list(sub.rglob("vocals.*"))
+    if not hits:
+        raise RuntimeError("demucs 跑完没找到 vocals 轨道")
+    return hits[0]

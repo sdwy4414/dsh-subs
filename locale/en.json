@@ -1,0 +1,7 @@
+{
+  "meta": {
+    "title": "Video subtitles",
+    "description": "Read a local video into subtitles — embedded track, speech, or burned-in OCR — and translate them into a bilingual SRT. Only text reaches the model.",
+    "detail": "docs/DETAIL.md"
+  }
+}

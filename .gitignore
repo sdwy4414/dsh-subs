@@ -1,0 +1,24 @@
+dist/
+__pycache__/
+*.pyc
+node_modules/
+*.log
+*.tmp
+
+# local artefacts a run leaves behind
+subs-output/
+downloads/
+deliver/
+*.job.json
+*.partial.json
+*.chunks.json
+PAUSE
+
+# editor / OS noise
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
+
+# keep the plugin's own runtime config out of the repo
+config.local.json

@@ -1,0 +1,22 @@
+# dsh-subs bundle patch: inserts this plugin's loader entry into a profile layer.
+# Every config key is optional; a wrong type or unknown key is a warning, never a
+# startup failure. See README.md for the full table.
+#
+#   pythonPath:      '<python>'                               # default: DSH_SUBS_PYTHON or 'python'
+#   ffmpegPath:      'C:\ffmpeg\bin\ffmpeg.exe'                # default: imageio-ffmpeg inside pythonPath
+#   modelRoot:       '~/.dsh/whisper-models'                    # faster-whisper download root
+#   whisperModel:    'small'                                    # tiny|base|small|medium|large-v3
+#   threads:         0                                          # 0 = auto
+#   ocrJpModel:      '~/.dsh/subs-models/japan_rec_crnn.onnx'
+#   ocrJpDict:       '~/.dsh/subs-models/japan_dict.txt'
+#   defaultLangAsr:  'auto'
+#   defaultLangOcr:  'auto'
+#   ocrInterval:     1.0
+#   ocrCrop:         0.30
+#   ocrSuspectScore: 0.62
+#   translateBatch:  60
+#   timeoutMs:       1800000
+
+- insert:
+    - id: dsh-subs
+      name: 'dsh-subs'
