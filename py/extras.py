@@ -6,6 +6,7 @@
 不静默降级，也不偷偷装东西。
 """
 import json
+import os
 import re
 import shutil
 import subprocess
@@ -19,8 +20,9 @@ def log(*a):
     print(*a, file=sys.stderr, flush=True)
 
 
-def run(cmd, timeout=3600):
-    p = subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=timeout)
+def run(cmd, timeout=3600, env=None):
+    p = subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8", errors="replace",
+                       timeout=timeout, env=env)
     if p.returncode != 0:
         raise RuntimeError("%s\n%s" % (Path(str(cmd[0])).name, (p.stderr or "")[-800:]))
     return p
@@ -214,11 +216,32 @@ def do_fetch(url: str, outdir: Path, subs_langs="zh-Hans,zh-CN,ai-zh,zh,en", cfg
     """B 站优先：先试 CC 字幕（有就 0 成本），再退回本地转写。带断点续传。"""
     cfg = cfg or {}
     exe = _ytdlp(cfg)
-    outdir.mkdir(parents=True, exist_ok=True)
+    # 沙箱里 ~/.dsh 下常常不允许子进程建目录，逐个位置试写，别让整条链路断在 mkdir
+    plugin_downloads = Path(__file__).resolve().parent.parent / "downloads"
+    candidates = [Path(outdir), Path.cwd() / "downloads", plugin_downloads,
+                  Path.home() / "Downloads" / "dsh-subs"]
+    last = None
+    for cand in candidates:
+        try:
+            cand.mkdir(parents=True, exist_ok=True)
+            probe = cand / ".write-test"
+            probe.write_text("1", encoding="utf-8")
+            probe.unlink()
+            outdir = cand
+            break
+        except Exception as exc:
+            last = exc
+    else:
+        raise RuntimeError("没有可写的下载目录，试过：%s（最后一个错误：%s）"
+                           % (", ".join(str(c) for c in candidates), last))
     tmpl = str(outdir / "%(title).80s.%(ext)s")
+    # yt-dlp 自己也用临时目录；沙箱里 %TEMP% 常不可写，指到下载目录旁边
+    tmpdir = outdir / ".tmp"
+    tmpdir.mkdir(parents=True, exist_ok=True)
     h = int(max_height or 1080)
     fmt = "bv*[height<=%d]+ba/b[height<=%d]/b" % (h, h)
     cmd = list(exe) + ["-c", "--no-playlist", "-f", fmt, "--merge-output-format", "mp4",
+                        "-P", "temp:" + str(tmpdir),
            "--write-subs", "--write-auto-subs", "--sub-langs", subs_langs,
            "--convert-subs", "srt", "-o", tmpl]
     browser = cfg.get("cookiesBrowser")
@@ -241,9 +264,12 @@ def do_fetch(url: str, outdir: Path, subs_langs="zh-Hans,zh-CN,ai-zh,zh,en", cfg
     if ff:
         cmd += ["--ffmpeg-location", str(ff)]  # 直接指到可执行文件，老版本只认目录会静默跳过合并
     cmd.append(url)
+    # 沙箱里 %TEMP% 不可写，把三个临时目录变量都指到下载目录旁边
+    child_env = dict(os.environ)
+    child_env.update({"TEMP": str(tmpdir), "TMP": str(tmpdir), "TMPDIR": str(tmpdir)})
     log("[fetch] yt-dlp:", " ".join(exe), "| height<=", h)
     try:
-        run(cmd, timeout=10800)
+        run(cmd, timeout=10800, env=child_env)
     except RuntimeError as exc:
         msg = str(exc)
         if ("cookie" in msg.lower()) and (cfg.get("cookiesBrowser") or cookies):
@@ -260,7 +286,7 @@ def do_fetch(url: str, outdir: Path, subs_langs="zh-Hans,zh-CN,ai-zh,zh,en", cfg
                     skip = True
                     continue
                 cleaned.append(c)
-            run(cleaned, timeout=10800)
+            run(cleaned, timeout=10800, env=child_env)
         else:
             raise
     vids = sorted(outdir.glob("*.mp4"), key=lambda p: p.stat().st_mtime, reverse=True)
