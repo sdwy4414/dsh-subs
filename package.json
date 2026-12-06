@@ -1,4 +1,4 @@
-﻿{
+{
   "name": "dsh-subs",
   "version": "0.1.3",
   "description": "Video subtitles for DSH: read embedded subtitle tracks, transcribe the audio, OCR burned-in text, and translate into a bilingual SRT — all local, only text reaches the model.",
