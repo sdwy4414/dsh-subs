@@ -1,4 +1,4 @@
-# -*- coding: utf-8 -*-
+﻿# -*- coding: utf-8 -*-
 """extras.py — 字幕带的自动检测、格式转换/平移/合并、压片、网上下载、实时字幕、人声分离。
 
 主流程留在 subs.py 里；这里只放"可选的第二条腿"：
@@ -165,7 +165,17 @@ def do_merge(paths, out: Path):
 
 
 # ---------------- 压片 ----------------
-def do_mux(subs, video: Path, srt: Path, out: Path, hard: bool, lang="chi", font_dir=None):
+def hard_style_for(subs, video: Path):
+    """按视频高度算字幕样式：竖屏 1080x2400 和横屏 1920x1080 不能用同一个字号。"""
+    info = subs.probe(video)
+    height = int(info.get("height") or 0) or 1080
+    # 1080p 约 44，4K 约 88，竖屏 2400 约 98
+    size = max(18, int(round(height * 0.041)))
+    margin = max(24, int(round(height * 0.055)))
+    return "FontName=Microsoft YaHei,FontSize=%d,Outline=2,Shadow=0,MarginV=%d" % (size, margin)
+
+
+def do_mux(subs, video: Path, srt: Path, out: Path, hard: bool, lang="chi", font_dir=None, style=None):
     """soft：把字幕作为软轨塞进 mp4；hard：烧进画面（画质有损）。"""
     out.parent.mkdir(parents=True, exist_ok=True)
     if hard:
@@ -173,6 +183,8 @@ def do_mux(subs, video: Path, srt: Path, out: Path, hard: bool, lang="chi", font
         vf = "subtitles='%s'" % srt_arg
         if font_dir:
             vf += ":fontsdir='%s'" % str(font_dir).replace("\\", "/").replace(":", "\\:")
+        # 字号跟画面高度走；force_style 里的逗号要转义，否则会被当成滤镜分隔符
+        vf += ":force_style='%s'" % (style or hard_style_for(subs, video)).replace(",", "\\,")
         cmd = [subs.ffmpeg_exe({}), "-hide_banner", "-loglevel", "error", "-y", "-i", str(video),
                "-vf", vf, "-c:v", "libx264", "-crf", "20", "-preset", "veryfast",
                "-c:a", "copy", "-movflags", "+faststart", str(out)]

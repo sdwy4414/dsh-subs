@@ -1,5 +1,30 @@
 # Changelog
 
+## 0.1.6
+
+Making the plugin survivable on a machine that has never run it before. The previous versions assumed the
+speech models were already on disk; on a fresh install the first video without an embedded track ended in
+`LocalEntryNotFoundError: check your internet connection`, because huggingface.co resolves to a black
+hole on many networks.
+
+- Model status is now checkable from the panel: `GET /api/dsh-subs/models` reports every expected
+  whisper model, whether it is complete, how many bytes it occupies and what is missing. Both layouts are
+  recognised — a flat `<modelRoot>/<name>-ct2/` folder and the `models--Systran--faster-whisper-*` cache
+  that faster-whisper creates itself.
+- One-click model download from the panel (「环境体检」 → 下载), served from ModelScope. Measured: small
+  464 MB downloads in about 30 s, progress polled every 2.5 s and shown as a percentage. The official
+  huggingface.co endpoint is not used at all — it is DNS-hijacked on the networks this was built for, and
+  hf-mirror throttles after a few gigabytes.
+- Missing models degrade instead of failing: `do_asr` returns `skipped / model-missing` with a Chinese
+  hint before touching the network, and `do_text` keeps going with OCR. A video that already carries a
+  subtitle track or burnt-in text still produces subtitles with no whisper model installed.
+- Errors are translated for humans: `LocalEntryNotFoundError`, connect timeouts, missing model files and
+  undecodable video each get a sentence that says what to do. The original exception name is kept in
+  `errorKind` for debugging.
+- Hard-burned subtitles scale with the frame height (`FontSize = height × 0.041`, `MarginV = height ×
+  0.055`) instead of a fixed 22 that looked tiny on 4K and enormous on a 1080×2400 phone recording.
+  `probe` now returns width and height so this is possible.
+
 ## 0.1.5
 
 Recognition strategy, tuned against three real videos: Japanese 8 min, English 11 min, Bilibili 29 min.

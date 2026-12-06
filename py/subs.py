@@ -44,6 +44,22 @@ def _det():
 run_ff = None  # 在 run() 定义后指向它
 
 
+def friendly_error(exc):
+    """把底层异常翻译成用户能照着做的一句话。"""
+    msg = str(exc) or type(exc).__name__
+    low = msg.lower()
+    if "localentrynotfound" in low or "snapshot" in low or "huggingface" in low:
+        return ("语音模型没有下载，而且这会儿连不上模型源。打开面板的「环境体检」，"
+                "点对应模型的下载按钮（走国内镜像，不依赖 huggingface.co）。")
+    if "10060" in msg or "connecttimeout" in low or "timed out" in low or "timeout" in low:
+        return "连不上模型源（网络被拦或超时）。改用面板里的下载按钮，它走国内镜像。"
+    if "no such file" in low and ("model" in low or ".bin" in low or ".onnx" in low):
+        return "模型文件不存在：" + msg.splitlines()[0][:160]
+    if "decoder" in low or "invalid data" in low:
+        return "打不开这个视频（编码不支持或文件损坏）。"
+    return msg.splitlines()[0][:200]
+
+
 def log(*a):
     print(*a, file=sys.stderr, flush=True)
 
@@ -88,6 +104,7 @@ run_ff = run
 def probe(path: Path):
     import av
     streams, subs, dur = [], 0, 0.0
+    width, height = 0, 0
     with av.open(str(path)) as c:
         if c.duration:
             dur = float(c.duration) / 1e6
@@ -102,10 +119,15 @@ def probe(path: Path):
                 item["duration"] = round(float(s.duration * s.time_base), 2)
             if s.type == "video":
                 item["size"] = "%dx%d" % (s.codec_context.width, s.codec_context.height)
+                # 竖屏和横屏差一倍，硬字幕字号要按这个算
+                if not height:
+                    width, height = int(s.codec_context.width or 0), int(s.codec_context.height or 0)
             streams.append(item)
     return {
         "duration": round(dur, 2),
         "streams": streams,
+        "width": width,
+        "height": height,
         "hasTextSub": any(s.get("type") == "subtitle" and s.get("textBased") for s in streams),
         "hasAudio": any(s.get("type") == "audio" for s in streams),
         "hasVideo": any(s.get("type") == "video" for s in streams),
@@ -391,6 +413,11 @@ def do_asr(video: Path, od: Path, cfg, lang, model_name, start=None, end=None, v
     if model_name and cfg.get("autoModel") is False:
         picked = model_name
     log("[asr] lang=%s(%.2f) model=%s (%s) threads=%s" % (want, prob, picked, why, cfg.get("threads")))
+    if not model_available(vroot, picked):
+        # 没有模型就别往下走：WhisperModel 会去联网下载，在国内只会挂到超时
+        return {"status": "skipped", "reason": "model-missing", "model": picked,
+                "hint": "语音模型 %s 没有下载（small 464 MB，medium 1.46 GB）。"
+                        "打开面板的「环境体检」，点对应模型的下载按钮。" % picked}
     model = WhisperModel(picked, device="cpu", compute_type="int8", download_root=vroot,
                          cpu_threads=int(cfg.get("threads") or max(4, (os.cpu_count() or 8) - 1)))
     use_vad = bool(cfg.get("vad", True)) if vad is None else bool(vad)
@@ -1034,7 +1061,9 @@ def do_text(video: Path, od: Path, cfg, args):
     if fallback is not None:
         return {"status": "applied", "chosen": "asr", "result": fallback, "tried": tried}
 
-    return {"status": "failed", "reason": "no-text-source", "tried": tried}
+    hints = [x.get("hint") for x in tried if x.get("hint")]
+    return {"status": "failed", "reason": "no-text-source", "tried": tried,
+            "hint": hints[0] if hints else None}
 
 
 def safe_name(name: str, limit: int = 48) -> str:
@@ -1303,8 +1332,8 @@ def main(argv=None):
             emit(**do_text(video, od, cfg, a))
     except Exception as exc:  # 把失败原因原样交出去，别只给一个 traceback
         import traceback
-        emit(ok=False, error=type(exc).__name__, detail="%s: %s\n%s" % (
-            type(exc).__name__, exc, traceback.format_exc()[-1600:]))
+        emit(ok=False, error=friendly_error(exc), errorKind=type(exc).__name__,
+             detail="%s: %s\n%s" % (type(exc).__name__, exc, traceback.format_exc()[-1600:]))
         return 1
     return 0
 
