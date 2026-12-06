@@ -1,4 +1,4 @@
-# -*- coding: utf-8 -*-
+﻿# -*- coding: utf-8 -*-
 """subs.py — dsh-subs 的本地取字后端（PyAV + ffmpeg + faster-whisper + rapidocr）。
 
 子命令：
@@ -189,6 +189,12 @@ def parse_srt(path: Path):
 
 
 # ---------------- 内嵌字幕 ----------------
+def srt_path(video: Path, od: Path) -> Path:
+    """一份视频产物一份字幕：<视频名>.srt，无论来源是内嵌轨、ASR 还是 OCR。"""
+    stem = (video.stem or "subtitle").strip() or "subtitle"
+    return od / (stem + ".srt")
+
+
 def do_embedded(video: Path, od: Path, cfg):
     info = probe(video)
     if not info["hasTextSub"]:
@@ -197,11 +203,12 @@ def do_embedded(video: Path, od: Path, cfg):
     for s in info["streams"]:
         if s.get("type") != "subtitle" or not s.get("textBased"):
             continue
-        dst = od / ("embedded_%d_%s.srt" % (s["ordinal"], s["codec"]))
+        dst = srt_path(video, od)
         run([ffmpeg_exe(cfg), "-hide_banner", "-loglevel", "error", "-y", "-i", str(video),
              "-map", "0:s:%d" % s["ordinal"], "-c:s", "srt", str(dst)])
         if dst.exists() and dst.stat().st_size > 0:
             got.append(str(dst))
+            break
     if not got:
         return {"status": "skipped", "reason": "empty-subtitle-stream"}
     cues = parse_srt(Path(got[0]))
@@ -268,10 +275,10 @@ def do_asr(video: Path, od: Path, cfg, lang, model_name, start=None, end=None, v
         pos = float(done.get("doneSeconds") or 0.0)
         while pos < audio_dur:
             if pause_file.exists():
-                write_srt(cues, od / "asr.srt")
+                write_srt(cues, srt_path(video, od))
                 ckpt_path.write_text(json.dumps({"cues": cues, "doneSeconds": pos}, ensure_ascii=False),
                                      encoding="utf-8")
-                return {"status": "paused", "engine": "asr", "srt": str(od / "asr.srt"),
+                return {"status": "paused", "engine": "asr", "srt": str(srt_path(video, od)),
                         "cues": len(cues), "doneSeconds": round(pos, 1),
                         "note": "已暂停；再次调用会在断点继续"}
             end_at = min(audio_dur, pos + chunk)
@@ -284,7 +291,7 @@ def do_asr(video: Path, od: Path, cfg, lang, model_name, start=None, end=None, v
                     cues.extend(split_long(round(s.start + off + pos, 2), round(s.end + off + pos, 2), txt,
                                             float(cfg.get("maxCue") or 8.0)))
             pos = end_at
-            write_srt(cues, od / "asr.srt")
+            write_srt(cues, srt_path(video, od))
             ckpt_path.write_text(json.dumps({"cues": cues, "doneSeconds": pos}, ensure_ascii=False),
                                  encoding="utf-8")
             progress("asr", round(min(pos, audio_dur), 1), round(audio_dur, 1))
@@ -300,7 +307,7 @@ def do_asr(video: Path, od: Path, cfg, lang, model_name, start=None, end=None, v
             if seen % 10 == 0:
                 progress("asr", round(min(s.end, audio_dur), 1), round(audio_dur, 1))
         progress("asr", round(audio_dur, 1), round(audio_dur, 1))
-    srt = write_srt(cues, od / "asr.srt")
+    srt = write_srt(cues, srt_path(video, od))
     return {"status": "applied", "engine": "asr", "srt": str(srt), "cues": len(cues),
             "language": inf.language, "langProb": round(float(inf.language_probability), 3)}
 
@@ -516,7 +523,7 @@ def do_ocr(video: Path, od: Path, cfg, lang, interval, crop, start, end, min_sco
         for ss, ee, tt in split_long(s, e, t, float(cfg.get("maxCue") or 8.0)):
             flat.append((ss, ee, tt, sc))
     cues = flat
-    srt = write_srt([(s, e, t) for s, e, t, _ in cues], od / "ocr.srt")
+    srt = write_srt([(s, e, t) for s, e, t, _ in cues], srt_path(video, od))
     suspect = [{"start": round(s, 2), "text": t, "score": round(sc, 2)}
                for s, e, t, sc in cues if sc < float(cfg.get("ocrSuspectScore") or 0.62)]
     if suspect:
