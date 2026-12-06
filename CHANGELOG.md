@@ -1,5 +1,28 @@
 # Changelog
 
+## 0.1.4
+
+Field fixes from a full 28-minute Bilibili run (download → 645 cues → translate → mux).
+
+- Long video titles no longer break extraction: `safe_name()` truncates the stem to 48 characters
+  with a short hash, and both the output directory and `<video>.srt` use it. An 80-character title
+  pushed the `subs_` directory past the Windows 260-character limit and every candidate failed.
+- A zero-cue extraction is reported as a failure with a readable reason instead of "done" with an
+  empty srt; an .srt with no cues now returns from translation immediately.
+- Concurrent translation no longer aborts on missed cues: after the block queue drains, the cues
+  the model skipped get up to four retry rounds (a 645-cue job used to stop at 635/645).
+- `translateError` is cleared once a retry succeeds, instead of leaving the old red line on the card.
+- State writes are serialized behind one promise chain and replaced atomically, with a unique temp
+  name plus EPERM/EBUSY retry: the 2 s panel poll, the queue worker and translation batches used to
+  splice two JSON payloads into the same job file, and the panel then showed "no subtitles yet"
+  for a job that existed.
+- `listJobs` ignores `config.json` and `queue.json`; they were rendered as two empty task cards on
+  every refresh.
+- Every subtitle is named after the video (`<video>.srt`, `<video>.zh.srt`) whether it came from an
+  embedded track, ASR or OCR, and the log file follows the video name instead of all jobs sharing
+  `asr.log`.
+- Panel progress prints as `mm:ss` instead of raw seconds, and an over-long error is truncated.
+
 ## 0.1.3
 
 Font subtitles become a first-class feature instead of an agent-only step.
