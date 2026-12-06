@@ -1,4 +1,4 @@
-﻿# -*- coding: utf-8 -*-
+# -*- coding: utf-8 -*-
 """subs.py — dsh-subs 的本地取字后端（PyAV + ffmpeg + faster-whisper + rapidocr）。
 
 子命令：
@@ -14,6 +14,7 @@
 """
 
 import argparse
+import hashlib
 import json
 import os
 import re
@@ -191,8 +192,7 @@ def parse_srt(path: Path):
 # ---------------- 内嵌字幕 ----------------
 def srt_path(video: Path, od: Path) -> Path:
     """一份视频产物一份字幕：<视频名>.srt，无论来源是内嵌轨、ASR 还是 OCR。"""
-    stem = (video.stem or "subtitle").strip() or "subtitle"
-    return od / (stem + ".srt")
+    return od / (safe_name(video.stem) + ".srt")
 
 
 def do_embedded(video: Path, od: Path, cfg):
@@ -630,13 +630,28 @@ def do_text(video: Path, od: Path, cfg, args):
     return {"status": "failed", "reason": "no-text-source", "tried": tried}
 
 
+def safe_name(name: str, limit: int = 48) -> str:
+    """Windows 路径上限 260 字符：长标题视频加前缀就爆，所以统一截断并留短哈希。
+
+    截断只发生在「目录名 / 文件名」这一层；界面上显示的仍是完整标题。
+    """
+    name = (name or "subtitle").strip() or "subtitle"
+    for ch in '<>:"/\\|?*':
+        name = name.replace(ch, "_")
+    name = name.strip(" .") or "subtitle"
+    if len(name) <= limit:
+        return name
+    digest = hashlib.sha1(name.encode("utf-8")).hexdigest()[:8]
+    return name[: max(1, limit - 9)].rstrip(" .") + "_" + digest
+
+
 def make_outdir(video: Path, out, cfg):
     """输出目录：视频旁边 → 配置目录 → home → 当前目录 → 临时目录，逐个试写。
 
     桌面、下载目录常禁止子进程建子目录；沙箱里连 TEMP 都可能不可写，
     所以这里必须逐个探测，而不是假设某个路径存在。
     """
-    stem = video.stem
+    stem = safe_name(video.stem)
     candidates = []
     if out:
         candidates.append(Path(out))
@@ -669,8 +684,11 @@ def make_outdir(video: Path, out, cfg):
             probe_file.unlink()
             return cand
         except Exception as exc:
-            errors.append("%s: %s" % (cand, type(exc).__name__))
-    raise RuntimeError("no writable output directory; tried " + "; ".join(errors))
+            errors.append("%s: %s" % (cand.name, type(exc).__name__))
+    raise RuntimeError(
+        "no writable output directory (名字可能过长或目录被占用)；已试 "
+        + str(len(errors)) + " 个位置：" + "; ".join(errors[:3])
+    )
 
 
 # ---------------- 预算预估 ----------------
