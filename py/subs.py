@@ -1,4 +1,4 @@
-# -*- coding: utf-8 -*-
+﻿# -*- coding: utf-8 -*-
 """subs.py — dsh-subs 的本地取字后端（PyAV + ffmpeg + faster-whisper + rapidocr）。
 
 子命令：
@@ -159,9 +159,44 @@ def split_long(s, e, text, max_dur=8.0):
     return out
 
 
+def breathe(cues, gap=0.08, min_dur=0.35):
+    """给相邻字幕留一点空白。
+
+    ASR / OCR 的段落算出来是首尾相接的（上一条的 end 等于下一条的 start），烧进画面就是
+    字幕永远挂着、一句话接一句话没有空档。每条提前 gap 秒收尾，眼睛才有换行的呼吸感。
+    只在「上一条压到下一条」时才动，本来就有间隙的地方保持原样。
+    """
+    ordered = sorted((float(s), float(e), t) for s, e, t in cues)
+    out = []
+    for i, (s, e, t) in enumerate(ordered):
+        if i + 1 < len(ordered):
+            nxt = ordered[i + 1][0]
+            if e >= nxt - 0.001:
+                e = max(s + min_dur, nxt - gap)
+        if e <= s:
+            e = s + min_dur
+        out.append((round(s, 3), round(e, 3), t))
+    return out
+
+
+def throttle(cues, max_dur=6.0):
+    """单条字幕别挂太久。
+
+    ASR 会把长时间的环境音、喘息、重复语气词合成一条段落，跑出 20～40 秒的超长 cue，
+    画面里没人说话字幕却一直挂着。超过 max_dur 的就从起点截断显示时长，文本不动
+    （切碎文本比早消失更难读）。
+    """
+    out = []
+    for s, e, t in cues:
+        if e - s > max_dur:
+            e = s + max_dur
+        out.append((s, e, t))
+    return out
+
+
 def write_srt(cues, path: Path):
     blocks = []
-    for i, (s, e, txt) in enumerate(cues, 1):
+    for i, (s, e, txt) in enumerate(breathe(throttle(cues)), 1):
         blocks.append("%d\n%s --> %s\n%s\n" % (i, fmt_ts(s), fmt_ts(e), txt))
     path.write_text("\n".join(blocks), encoding="utf-8")
     return path
@@ -216,6 +251,104 @@ def do_embedded(video: Path, od: Path, cfg):
 
 
 # ---------------- ASR ----------------
+FILLER_PATTERNS = {
+    # 纯拟声 / 喘息 / 语气词：这类条目翻出来只会干扰观感
+    "ja": re.compile(r"^[ぁあぃいぅうぇえぉおかがはばぱふぶへほっんー…、。\s]{1,6}$"),
+    "en": re.compile(r"^(a+h+|o+h+|u+h+|h?m+|ugh+|oof+|ooh+|mm+|hm+)$", re.IGNORECASE),
+    "zh": re.compile(r"^[嗯啊呃唔哈唉哎哦噢呀哇诶欸]{1,6}$"),
+}
+
+# 语言 → 识别档位：日语是 whisper 的弱项，英语/中文小模型就够
+MODEL_BY_LANG = {"ja": "medium", "en": "small", "zh": "small"}
+
+
+def detect_lang(audio, vroot, cfg):
+    """用前 60 秒判语言；检测用小模型，避免为了一次探测就加载大模型。"""
+    from faster_whisper import WhisperModel
+    probe = audio[: 16000 * 60]
+    if len(probe) < 16000:
+        return "auto", 0.0
+    model = WhisperModel("small", device="cpu", compute_type="int8", download_root=str(vroot),
+                         cpu_threads=int(cfg.get("threads") or max(4, (os.cpu_count() or 8) - 1)))
+    try:
+        _segs, info = model.transcribe(probe, language=None, vad_filter=False, beam_size=1)
+        return (info.language or "auto"), float(getattr(info, "language_probability", 0.0) or 0.0)
+    except Exception as exc:
+        log("[asr] language detect failed:", exc)
+        return "auto", 0.0
+
+
+def local_model_dir(vroot, name):
+    """<modelRoot>/medium-ct2/ 这种手放的模型目录，faster-whisper 可以直接按路径加载。"""
+    p = Path(vroot) / ("%s-ct2" % name)
+    mb = p / "model.bin"
+    try:
+        if mb.exists() and mb.stat().st_size > 1024 * 1024:
+            return str(p)
+    except OSError:
+        return None
+    return None
+
+
+def model_available(vroot, name):
+    """本地是否已经有这个模型（手放目录或 HF 缓存，有 model.bin 才算）。"""
+    if not name:
+        return False
+    if local_model_dir(vroot, name):
+        return True
+    root = Path(vroot) / ("models--Systran--faster-whisper-%s" % name)
+    if not root.exists():
+        return False
+    for f in root.rglob("model.bin"):
+        try:
+            if f.stat().st_size > 1024 * 1024:
+                return True
+        except OSError:
+            continue
+    return False
+
+
+def pick_model(lang, prob, cfg, vroot):
+    """按语言自动选档；目标模型没下载好就退回 small，不在这里等下载。"""
+    if cfg.get("autoModel") is False:
+        return cfg.get("whisperModel") or "small", "config"
+    wanted = MODEL_BY_LANG.get(lang) if prob >= 0.6 else "medium"
+    wanted = wanted or "medium"
+    local = local_model_dir(vroot, wanted)
+    if local:
+        return local, "local:%s(%s)" % (wanted, lang)
+    if model_available(vroot, wanted):
+        return wanted, "lang:%s(%.2f)" % (lang, prob)
+    for cand in ("small", "base", "medium"):
+        if model_available(vroot, cand):
+            return cand, "fallback:missing-%s" % wanted
+    return "small", "missing-all:%s" % wanted
+
+
+def is_filler(text, lang, dur):
+    """纯拟声/喘息判据：短词给更长时间容差，因为喘息常被切成 2 秒一条。"""
+    t = (text or "").strip()
+    if not t or len(t) > 6:
+        return False
+    pat = FILLER_PATTERNS.get(lang)
+    if not (pat and pat.match(t)):
+        return False
+    return dur < (3.0 if len(t) <= 4 else 1.5)
+
+
+def keep_segment(seg, lang, cfg):
+    """丢掉「模型自己都说这段没语音」和「纯喘息」的条目，避免没说话却冒字幕。"""
+    if cfg.get("dropNonSpeech") is False:
+        return True
+    no_speech = float(getattr(seg, "no_speech_prob", 0.0) or 0.0)
+    if no_speech > float(cfg.get("noSpeechThreshold") or 0.6):
+        return False
+    dur = float(seg.end) - float(seg.start)
+    if is_filler(seg.text, lang, dur):
+        return False
+    return True
+
+
 def read_wav16k(path: Path):
     import wave
     import numpy as np
@@ -228,8 +361,6 @@ def read_wav16k(path: Path):
 
 def do_asr(video: Path, od: Path, cfg, lang, model_name, start=None, end=None, vad=None):
     from faster_whisper import WhisperModel
-
-    model_name = model_name or cfg.get("whisperModel") or "small"
 
     src = video
     if cfg.get("separate"):
@@ -251,15 +382,27 @@ def do_asr(video: Path, od: Path, cfg, lang, model_name, start=None, end=None, v
 
     vroot = cfg.get("modelRoot") or str(Path.home() / ".dsh" / "whisper-models")
     Path(vroot).mkdir(parents=True, exist_ok=True)
-    log("[asr] model=%s threads=%s" % (model_name, cfg.get("threads")))
-    model = WhisperModel(model_name, device="cpu", compute_type="int8", download_root=vroot,
+
+    want = lang if lang not in (None, "", "auto") else None
+    prob = 1.0
+    if want is None:
+        want, prob = detect_lang(audio, vroot, cfg)
+    picked, why = pick_model(want, prob, cfg, vroot)
+    if model_name and cfg.get("autoModel") is False:
+        picked = model_name
+    log("[asr] lang=%s(%.2f) model=%s (%s) threads=%s" % (want, prob, picked, why, cfg.get("threads")))
+    model = WhisperModel(picked, device="cpu", compute_type="int8", download_root=vroot,
                          cpu_threads=int(cfg.get("threads") or max(4, (os.cpu_count() or 8) - 1)))
     use_vad = bool(cfg.get("vad", True)) if vad is None else bool(vad)
-    segs, inf = model.transcribe(audio, language=None if lang in (None, "", "auto") else lang,
-                                 vad_filter=use_vad, beam_size=5, condition_on_previous_text=False)
+    # 日语连读多，静音阈值放短些，少把一句话劈成两半
+    vad_params = {"min_silence_duration_ms": 200 if want == "ja" else 300, "threshold": 0.5}
+    segs, inf = model.transcribe(audio, language=None if want in (None, "", "auto") else want,
+                                 vad_filter=use_vad, vad_parameters=vad_params if use_vad else None,
+                                 beam_size=5, condition_on_previous_text=False)
     off = start or 0.0
     cues = []
     seen = 0
+    dropped = 0
     audio_dur = len(audio) / 16000.0
     progress("asr", 0, round(audio_dur, 1))
     pause_file = od / "PAUSE"
@@ -283,9 +426,14 @@ def do_asr(video: Path, od: Path, cfg, lang, model_name, start=None, end=None, v
                         "note": "已暂停；再次调用会在断点继续"}
             end_at = min(audio_dur, pos + chunk)
             a, b = int(pos * 16000), int(end_at * 16000)
-            part, _info = model.transcribe(audio[a:b], language=None if lang in (None, "", "auto") else lang,
-                                           vad_filter=use_vad, beam_size=5, condition_on_previous_text=False)
+            part, _info = model.transcribe(audio[a:b], language=None if want in (None, "", "auto") else want,
+                                           vad_filter=use_vad,
+                                           vad_parameters=vad_params if use_vad else None,
+                                           beam_size=5, condition_on_previous_text=False)
             for s in part:
+                if not keep_segment(s, want, cfg):
+                    dropped += 1
+                    continue
                 txt = (s.text or "").strip()
                 if txt:
                     cues.extend(split_long(round(s.start + off + pos, 2), round(s.end + off + pos, 2), txt,
@@ -300,6 +448,9 @@ def do_asr(video: Path, od: Path, cfg, lang, model_name, start=None, end=None, v
         progress("asr", 0, round(audio_dur, 1))
         for s in segs:
             seen += 1
+            if not keep_segment(s, want, cfg):
+                dropped += 1
+                continue
             txt = (s.text or "").strip()
             if txt:
                 cues.extend(split_long(round(s.start + off, 2), round(s.end + off, 2), txt,
@@ -307,9 +458,15 @@ def do_asr(video: Path, od: Path, cfg, lang, model_name, start=None, end=None, v
             if seen % 10 == 0:
                 progress("asr", round(min(s.end, audio_dur), 1), round(audio_dur, 1))
         progress("asr", round(audio_dur, 1), round(audio_dur, 1))
+    if dropped:
+        log("[asr] dropped %d segment(s) as non-speech/filler" % dropped)
     srt = write_srt(cues, srt_path(video, od))
+    covered = sum(max(0.0, e - s) for s, e, _ in sorted(cues))
     return {"status": "applied", "engine": "asr", "srt": str(srt), "cues": len(cues),
-            "language": inf.language, "langProb": round(float(inf.language_probability), 3)}
+            "language": want, "langProb": round(prob, 3), "model": picked, "dropped": dropped,
+            "coverage": round(covered / audio_dur, 3) if audio_dur else 0.0,
+            "audioSeconds": round(audio_dur, 1),
+            "speechRatio": round(speech_activity(audio), 3)}
 
 
 # ---------------- OCR ----------------
@@ -528,8 +685,11 @@ def do_ocr(video: Path, od: Path, cfg, lang, interval, crop, start, end, min_sco
                for s, e, t, sc in cues if sc < float(cfg.get("ocrSuspectScore") or 0.62)]
     if suspect:
         write_srt([(x["start"], x["start"] + 1.5, x["text"]) for x in suspect], od / "ocr.suspect.srt")
+    covered = sum(max(0.0, e - s) for s, e, _t, _sc in cues)
+    duration = float(probe(video)["duration"] or 0)
     result = {"status": "applied", "engine": eng.name, "lang": lang, "srt": str(srt),
               "frames": len(frames), "cues": len(cues), "suspect": len(suspect),
+              "coverage": round(covered / duration, 3) if duration else 0.0,
               "suspectSrt": str(od / "ocr.suspect.srt") if suspect else None}
     # 可疑比例过高时，额外给一张字幕条拼图作为退路（模型能直接读图，不依赖 OCR）
     ratio = (len(suspect) / len(cues)) if cues else 0.0
@@ -585,7 +745,11 @@ def do_strip(video: Path, od: Path, cfg, t_from, t_to, max_strips, step, band):
 
 # ---------------- 编排 ----------------
 def quality_gate(step, result, video: Path, min_cues=3, min_cover=0.15):
-    """auto 模式下的一票否决：字幕条数太少或占总时长比例太低就继续降级。"""
+    """auto 模式下判断要不要继续降级。
+
+    条数和覆盖率是两回事：一条十分钟的游戏录屏可能只有最后几句话有对白，
+    覆盖率天然很低，但字幕本身是对的。所以条数够多（≥5）时不再用覆盖率否决。
+    """
     srt = result.get("srt")
     if not srt or not Path(srt).exists():
         return False, "no-srt"
@@ -595,38 +759,281 @@ def quality_gate(step, result, video: Path, min_cues=3, min_cover=0.15):
     cover = (covered / dur) if dur else 0.0
     if dur > 60 and len(cues) < min_cues:
         return False, "too-few-cues(%d)" % len(cues)
-    if cover < min_cover:
+    if cover < min_cover and len(cues) < 5:
         return False, "coverage-%.0f%%" % (cover * 100)
     return True, "ok"
 
 
+def speech_activity(audio, frame=0.02, ratio=0.05):
+    """粗略的语音活跃度：高于峰值一定比例的帧占多大比重。
+
+    用来区分「这一段真的没人说话」和「VAD 把低音量语音切掉了」——
+    前者关 VAD 重跑也是白跑。
+    """
+    try:
+        import numpy as np
+    except Exception:
+        return 0.0
+    n = int(16000 * frame)
+    if n < 16 or len(audio) < n * 8:
+        return 0.0
+    usable = len(audio) // n * n
+    frames = np.asarray(audio[:usable]).reshape(-1, n)
+    rms = np.sqrt((frames ** 2).mean(axis=1))
+    peak = float(rms.max() or 0)
+    if peak <= 0:
+        return 0.0
+    return float((rms > peak * ratio).sum()) / float(len(rms))
+
+
+def maybe_retry_without_vad(video: Path, od: Path, cfg, args, r):
+    """覆盖率太低就关掉 VAD 再跑一遍。
+
+    VAD 会把低音量的气声整段判成"没人说话"直接跳过，气声多的素材因此漏掉大量台词。
+    关掉 VAD 慢很多（7 分钟片从 4 分钟涨到 25 分钟），所以只在第一遍覆盖率不达标时兜底。
+    """
+    if cfg.get("autoRetryVad") is False:
+        return r
+    if r.get("status") != "applied":
+        return r
+    cover = float(r.get("coverage") or 0)
+    dur = float(r.get("audioSeconds") or 0)
+    limit = float(cfg.get("asrMinCoverage") or 0.3)
+    if cover >= limit or dur < 60:
+        return r
+    # 素材本身就没多少语音（录屏、纯音乐、大段静音）：关 VAD 也不会变出对白
+    activity = float(r.get("speechRatio") or 0)
+    if activity < 0.25:
+        log("[asr] speech activity %.0f%%, treated as sparse audio, skip no-VAD retry"
+            % (activity * 100))
+        return {**r, "note": "sparse-audio:skip-retry"}
+    log("[asr] coverage %.0f%% < %.0f%%, retrying without VAD" % (cover * 100, limit * 100))
+    srt_path_now = Path(r["srt"])
+    backup = None
+    try:
+        backup = srt_path_now.with_name(srt_path_now.stem + ".vad-backup.srt")
+        backup.write_bytes(srt_path_now.read_bytes())
+    except OSError:
+        backup = None
+    try:
+        (od / "asr.chunks.json").unlink()
+    except OSError:
+        pass
+    r2 = do_asr(video, od, cfg, args.lang_asr, args.model, args.start, args.end, vad=False)
+    cover2 = float(r2.get("coverage") or 0) if r2.get("status") == "applied" else 0.0
+    if r2.get("status") == "applied" and cover2 > cover + 0.02:
+        log("[asr] no-VAD coverage %.0f%%, keeping it" % (cover2 * 100))
+        return {**r2, "note": "auto-retry:no-vad"}
+    if backup is not None and backup.exists():
+        try:
+            srt_path_now.write_bytes(backup.read_bytes())
+        except OSError:
+            pass
+    log("[asr] no-VAD coverage %.0f%%, kept the VAD version" % (cover2 * 100))
+    return {**r, "note": "auto-retry:kept-vad"}
+
+
+def probe_hard_sub(video: Path, od: Path, cfg, lang, crop, samples=8):
+    """抽几帧看画面底部有没有稳定的硬字幕，决定要不要走 OCR 而不是音频。
+
+    只看底部字幕带：命中判据是「识别出 ≥4 个字且置信度 ≥0.6」，
+    返回命中比例，调用方按 60% / 20% 两档决定纯 OCR、混合还是纯语音。
+    """
+    try:
+        import cv2
+    except Exception as exc:
+        log("[probe] cv2 unavailable:", exc)
+        return {"frames": 0, "hits": 0, "ratio": 0.0, "samples": []}
+    dur = float(probe(video)["duration"] or 0)
+    if dur < 30:
+        return {"frames": 0, "hits": 0, "ratio": 0.0, "samples": []}
+    engine_lang = "ja" if lang == "ja" else "zh"
+    try:
+        eng = make_engine(engine_lang, cfg)
+    except Exception as exc:
+        log("[probe] ocr engine unavailable:", exc)
+        return {"frames": 0, "hits": 0, "ratio": 0.0, "samples": []}
+    tmp = od / "_hardprobe"
+    tmp.mkdir(parents=True, exist_ok=True)
+    for p in tmp.glob("*.png"):
+        try:
+            p.unlink()
+        except OSError:
+            pass
+    hits = 0
+    total = 0
+    seen = []
+    for i in range(samples):
+        t = dur * (i + 0.5) / samples
+        frame = tmp / ("f%02d.png" % i)
+        run([ffmpeg_exe(cfg), "-hide_banner", "-loglevel", "error", "-y",
+             "-ss", "%.2f" % t, "-i", str(video), "-frames:v", "1", str(frame)])
+        img = cv2.imread(str(frame)) if frame.exists() else None
+        if img is None:
+            continue
+        total += 1
+        h, w = img.shape[0], img.shape[1]
+        # 只取底部字幕带的中间段：右下角常是作者水印（@GasprArt 这种），会把判据带偏
+        band_img = img[int(h * (1 - crop)):, int(w * 0.12):int(w * 0.88)]
+        txt, sc = eng(band_img)
+        raw = re.sub(r"@\w+", "", txt or "")
+        clean = norm(raw)
+        words = re.findall(r"[A-Za-z]{2,}", raw)
+        cjk = len(re.findall(r"[\u3040-\u30ff\u4e00-\u9fff]", raw))
+        # 真字幕至少像一句话：够长，且要么是多词英文，要么是成串汉字/假名
+        ok = len(clean) >= 6 and (len(words) >= 2 or cjk >= 4) and float(sc) >= 0.6
+        if ok:
+            hits += 1
+        seen.append({"t": round(t, 1), "text": clean[:40], "score": round(float(sc), 2), "hit": ok})
+    ratio = (hits / total) if total else 0.0
+    log("[probe] hard-sub %d/%d (%.0f%%)" % (hits, total, ratio * 100))
+    return {"frames": total, "hits": hits, "ratio": round(ratio, 3), "samples": seen, "lang": engine_lang}
+
+
+def strip_watermark(text):
+    """去掉作者水印：@xxx、GasprArt 这类签名会和字幕粘在同一个文本框里（甚至没有空格）。"""
+    t = re.sub(r"@\w+", " ", text or "")
+    t = re.sub(r"(?i)gaspr\s*art", " ", t)
+    t = re.sub(r"(?i)aspr\s*art", " ", t)
+    return re.sub(r"\s+", " ", t).strip(" .,:;-")
+
+
+def fill_gaps_with_ocr(video: Path, od: Path, cfg, args, asr_result, min_gap=2.0, max_gaps=8):
+    """ASR 有空档、画面又有硬字幕时，只对空档开窗口做 OCR，把台词补进去。"""
+    srt_now = Path(asr_result["srt"])
+    cues = parse_srt(srt_now)
+    if not cues:
+        return None
+    dur = float(probe(video)["duration"] or 0)
+    gaps = []
+    prev_end = 0.0
+    for s, e, _t in cues:
+        if s - prev_end >= min_gap:
+            gaps.append((prev_end, s))
+        prev_end = max(prev_end, e)
+    if dur - prev_end >= min_gap:
+        gaps.append((prev_end, dur))
+    gaps = sorted(gaps, key=lambda g: g[1] - g[0], reverse=True)[:max_gaps]
+    if not gaps:
+        return None
+    tmp_od = od / "_gapocr"
+    tmp_od.mkdir(parents=True, exist_ok=True)
+    added = []
+    for (a, b) in gaps:
+        try:
+            rr = do_ocr(video, tmp_od, cfg, args.lang_ocr, max(0.5, float(args.interval)),
+                        args.crop, a, b, args.min_score)
+        except Exception as exc:
+            log("[fill] ocr %.1f-%.1f failed: %s" % (a, b, exc))
+            continue
+        if rr.get("status") != "applied":
+            continue
+        for (cs, ce, ct) in parse_srt(Path(rr["srt"])):
+            if a - 0.6 <= cs <= b + 0.6:
+                cleaned = strip_watermark(ct)
+                # 洗完只剩水印的丢掉；不足 1.2 秒的多半是同一句的碎片，别和 ASR 条目重复
+                if len(norm(cleaned)) < 6 or (ce - cs) < 1.2:
+                    continue
+                added.append((cs, ce, cleaned))
+    if not added:
+        log("[fill] no text found in the gaps")
+        return None
+    merged = sorted(list(cues) + added, key=lambda x: x[0])
+    srt = write_srt(merged, srt_now)
+    log("[fill] added %d cue(s) from hard subtitles" % len(added))
+    return {**asr_result, "srt": str(srt), "cues": len(merged), "filled": len(added),
+            "note": "auto:asr+hard-sub-fill"}
+
+
 def do_text(video: Path, od: Path, cfg, args):
     src = args.source
-    order = {"auto": ["embedded", "asr", "ocr"], "embedded": ["embedded"],
-             "asr": ["asr"], "ocr": ["ocr"], "strip": ["strip"]}[src]
     tried = []
-    for step in order:
-        if step == "embedded":
-            r = do_embedded(video, od, cfg)
-        elif step == "asr":
-            if not probe(video)["hasAudio"]:
-                r = {"status": "skipped", "reason": "no-audio"}
-            else:
-                r = do_asr(video, od, cfg, args.lang_asr, args.model, args.start, args.end)
-        elif step == "ocr":
-            r = do_ocr(video, od, cfg, args.lang_ocr, args.interval, args.crop,
-                       args.start, args.end, args.min_score)
-        else:
-            band = tuple(float(x) for x in args.band.split(",")) if args.band else None
-            r = do_strip(video, od, cfg, args.start or 0, args.end, args.max_strips,
-                         args.strip_step, band)
-        if r.get("status") == "applied" and src == "auto" and step in ("embedded", "asr"):
+
+    fallback = None
+
+    def keep(step, r, strict=False):
+        """strict=True 时过不了质量门就返回 None，让调用方继续降级而不是直接判失败。"""
+        tried.append({"step": step, **r})
+        if r.get("status") != "applied":
+            return None
+        if strict and src == "auto":
             ok, why = quality_gate(step, r, video)
             if not ok:
-                r = {**r, "status": "rejected", "reason": "quality-gate:" + why}
-        tried.append({"step": step, **r})
-        if r.get("status") == "applied":
-            return {"status": "applied", "chosen": step, "result": r, "tried": tried}
+                return None
+        return {"status": "applied", "chosen": step, "result": r, "tried": tried}
+
+    hardness = None
+    if src == "auto" and cfg.get("hardSubDetect") is not False:
+        try:
+            hardness = probe_hard_sub(video, od, cfg, args.lang_ocr, args.crop)
+        except Exception as exc:
+            log("[probe] hard-sub probe failed:", exc)
+            hardness = None
+
+    if src in ("auto", "embedded"):
+        r = do_embedded(video, od, cfg)
+        done = keep("embedded", r)
+        if done:
+            return done
+        if src == "embedded":
+            return {"status": "failed", "reason": r.get("reason") or "embedded-failed", "tried": tried}
+
+    # 画面基本全程有字：直接翻字幕，完全不碰音频
+    ratio = float((hardness or {}).get("ratio") or 0)
+    if src == "auto" and ratio >= float(cfg.get("hardSubRatio") or 0.6):
+        r = do_ocr(video, od, cfg, args.lang_ocr, args.interval, args.crop,
+                   args.start, args.end, args.min_score)
+        r = {**r, "note": "auto:hard-sub(%.0f%%)" % (ratio * 100), "hardSub": hardness}
+        done = keep("ocr", r)
+        if done:
+            return done
+
+    if src in ("auto", "asr"):
+        if not probe(video)["hasAudio"]:
+            keep("asr", {"status": "skipped", "reason": "no-audio"})
+        else:
+            r = do_asr(video, od, cfg, args.lang_asr, args.model, args.start, args.end)
+            r = maybe_retry_without_vad(video, od, cfg, args, r)
+            if r.get("status") == "applied" and hardness and 0.2 <= ratio < 0.6 \
+                    and cfg.get("hardSubFill") is not False:
+                filled = fill_gaps_with_ocr(video, od, cfg, args, r)
+                if filled:
+                    r = {**filled, "hardSub": hardness}
+            done = keep("asr", r, strict=True)
+            if done:
+                return done
+            # 过不了质量门不等于失败：素材可能本来就只在几分钟里有对话，
+            # 把结果留作兜底，继续试 OCR，全都不过就用它
+            if r.get("status") == "applied":
+                ok, why = quality_gate("asr", r, video)
+                if not ok:
+                    log("[asr] sparse (%s), keeping as fallback" % why)
+                    fallback = {**r, "note": "sparse-speech:" + why}
+
+    if src in ("auto", "ocr"):
+        # 已有语音结果、画面探测又是 0 命中：再全片 OCR 一遍纯属白跑
+        skip_ocr = (src == "auto" and fallback is not None
+                    and (hardness is None or float(hardness.get("ratio") or 0) == 0))
+        if not skip_ocr:
+            r = do_ocr(video, od, cfg, args.lang_ocr, args.interval, args.crop,
+                       args.start, args.end, args.min_score)
+            done = keep("ocr", r)
+            if done:
+                # 已有语音结果时，OCR 只有覆盖率更高才顶替它，别用几行水印换掉整段对白
+                if fallback is None or float(r.get("coverage") or 0) > float(fallback.get("coverage") or 0):
+                    return done
+
+    if src == "strip":
+        band = tuple(float(x) for x in args.band.split(",")) if args.band else None
+        r = do_strip(video, od, cfg, args.start or 0, args.end, args.max_strips,
+                     args.strip_step, band)
+        done = keep("strip", r)
+        if done:
+            return done
+
+    if fallback is not None:
+        return {"status": "applied", "chosen": "asr", "result": fallback, "tried": tried}
+
     return {"status": "failed", "reason": "no-text-source", "tried": tried}
 
 
@@ -779,6 +1186,17 @@ def main(argv=None):
     ap.add_argument("--price-out", type=float, default=None, help="每百万输出 token 的价格")
     ap.add_argument("--price-currency", default=None)
     ap.add_argument("--no-vad", action="store_true", help="关掉语音活动过滤；唱歌、纯音乐素材必须关")
+    ap.add_argument("--asr-min-coverage", type=float, default=None,
+                    help="覆盖率低于这个比例就关 VAD 重跑（0-1）")
+    ap.add_argument("--no-auto-retry-vad", action="store_true", help="关掉「覆盖率太低自动关 VAD 重跑」")
+    ap.add_argument("--hard-sub-ratio", type=float, default=None,
+                    help="硬字幕命中比例达到多少就整片走 OCR（默认 0.6）")
+    ap.add_argument("--no-hard-sub", action="store_true", help="不做硬字幕探测")
+    ap.add_argument("--no-hard-sub-fill", action="store_true", help="不用硬字幕补语音识别的空档")
+    ap.add_argument("--no-auto-model", action="store_true", help="不按语言自动切模型")
+    ap.add_argument("--no-drop-non-speech", action="store_true", help="不过滤纯拟声/无语音条目")
+    ap.add_argument("--no-speech-threshold", type=float, default=None,
+                    help="no_speech_prob 超过多少就丢掉（默认 0.6）")
     ap.add_argument("--cookies", default=None, help="yt-dlp 用的 cookies.txt 路径（B 站 1080p 需要登录）")
     ap.add_argument("--cookies-browser", default=None, help="直接从浏览器读 cookie：edge / chrome / firefox")
     ap.add_argument("--max-height", type=int, default=1080, help="下载画质上限，例如 720 / 1080")
@@ -806,6 +1224,22 @@ def main(argv=None):
     if a.cookies_browser:
         cfg["cookiesBrowser"] = a.cookies_browser
     cfg["vad"] = not a.no_vad
+    if a.asr_min_coverage is not None:
+        cfg["asrMinCoverage"] = a.asr_min_coverage
+    if a.no_auto_retry_vad:
+        cfg["autoRetryVad"] = False
+    if a.hard_sub_ratio is not None:
+        cfg["hardSubRatio"] = a.hard_sub_ratio
+    if a.no_hard_sub:
+        cfg["hardSubDetect"] = False
+    if a.no_hard_sub_fill:
+        cfg["hardSubFill"] = False
+    if a.no_auto_model:
+        cfg["autoModel"] = False
+    if a.no_drop_non_speech:
+        cfg["dropNonSpeech"] = False
+    if a.no_speech_threshold is not None:
+        cfg["noSpeechThreshold"] = a.no_speech_threshold
     if a.separate:
         cfg["separate"] = True
     cfg.setdefault("ocrJpModel", str(Path.home() / ".dsh" / "subs-models" / "japan_rec_crnn.onnx"))

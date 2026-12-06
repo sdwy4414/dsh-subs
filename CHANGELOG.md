@@ -1,5 +1,39 @@
 # Changelog
 
+## 0.1.5
+
+Recognition strategy, tuned against three real videos: Japanese 8 min, English 11 min, Bilibili 29 min.
+
+- Language-aware model choice: the first 60 s are probed, then ja → medium, en/zh → small, anything
+  else → medium. A model that is not on disk falls back to whatever is available instead of blocking
+  on a download; a locally unpacked `<modelRoot>/medium-ct2` is accepted as a model path.
+- Hard-subtitle probe: eight frames of the subtitle band are OCR'd, the corner watermark is ignored,
+  and the hit ratio decides the path — ≥60% goes through OCR only (audio never touched), 20–60% runs
+  ASR first and refills the gaps from the burnt-in text, <20% runs ASR only.
+- Gap refill removes watermark-only cues and fragments shorter than 1.2 s, so a watermark never turns
+  into a translated line and one sentence is not translated twice.
+- Sparse material is no longer a failure: five lines of dialogue in a ten-minute screen recording are
+  delivered, instead of being rejected by the coverage gate. The gate now treats "enough cues" as
+  sufficient on its own.
+- Speech-activity probe before any VAD retry: when fewer than 25% of audio frames carry sound the video
+  is treated as sparse and the expensive no-VAD pass is skipped.
+- No-VAD retry is automatic: coverage below 30% reruns without VAD, keeps the first result as
+  `*.vad-backup.srt`, and only adopts the retry when it gains more than two points of coverage.
+- Non-speech filtering: segments the model marks as silence are dropped, and pure interjections
+  (うぅん / はぁ / ahh / hmm …) are dropped via a language-specific table with a length-graded
+  duration limit, so breathing never becomes a subtitle line.
+- Subtitle timing: adjacent cues keep an 80 ms gap, and no single cue runs longer than 6 s.
+- `--no-vad`, the coverage thresholds and the filter switches now actually reach the Python side;
+  before this they were parsed only by the panel and every run used the built-in defaults.
+- The deliver folder keeps videos and subtitles apart (`字幕\`), so a player cannot auto-load a sidecar
+  subtitle on top of a burned-in one.
+- The queue accepts a folder (expanding every video inside it) and rejects unreachable paths before
+  queueing, instead of creating a task that is bound to fail.
+- Dropping a file on the panel resolves it by name — the renderer cannot read absolute paths — and a
+  dropped folder name resolves to the folder that actually contains videos.
+- Job cards delete properly again: bare filenames map to their job key, and `listJobs` ignores
+  `config.json` / `queue.json`.
+
 ## 0.1.4
 
 Field fixes from a full 28-minute Bilibili run (download → 645 cues → translate → mux).

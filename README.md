@@ -72,7 +72,16 @@ Everything is optional; a wrong key only warns.
 | `pythonPath` | `$DSH_SUBS_PYTHON` or `python` | interpreter that has the dependencies |
 | `ffmpegPath` | imageio-ffmpeg's bundled binary | use your own ffmpeg |
 | `modelRoot` | `~/.dsh/whisper-models` | faster-whisper download root |
-| `whisperModel` | `small` | `tiny`/`base`/`small`/`medium`/`large-v3` |
+| `whisperModel` | `small` | `tiny`/`base`/`small`/`medium`/`large-v3`, or a local CT2 folder |
+| `autoModel` | `true` | pick the model by detected language: ja → medium, en/zh → small, else medium |
+| `vad` | `true` | speech-activity filter; disable for singing or pure music |
+| `autoRetryVad` | `true` | rerun without VAD when coverage comes out low |
+| `asrMinCoverage` | `0.30` | coverage below this triggers the no-VAD rerun |
+| `hardSubDetect` | `true` | probe whether the picture already carries burnt-in subtitles |
+| `hardSubRatio` | `0.60` | hit ratio at which the whole video goes OCR-only |
+| `hardSubFill` | `true` | refill ASR gaps from the burnt-in text (20–60% band) |
+| `dropNonSpeech` | `true` | drop segments marked as silence and pure interjections |
+| `noSpeechThreshold` | `0.60` | `no_speech_prob` above this is discarded |
 | `threads` | 0 | 0 = auto |
 | `ocrJpModel`, `ocrJpDict` | `~/.dsh/subs-models/…` | Japanese OCR head |
 | `defaultLangAsr`, `defaultLangOcr` | `auto` | recognition language |
