@@ -1,45 +1,54 @@
-﻿# Changelog
-
-## 0.1.7
-
-- The video field is a drop zone: drag a file from Explorer (the desktop shell hands over its absolute path), or
-  click 浏览… to pick one. Typing a path still works.
-- After a link download finishes, extraction starts on its own when the video has no subtitle track
-  (`autoExtract`, default on); task cards also get an explicit 取字幕 button.
-- Status wording no longer hides 已下载，待取字 behind 上次没跑完.
-
-## 0.1.6
-
-- Fixed every tool that still expected the old runner shape (`{ result }`): probe, text, fetch and export were
-  returning `undefined` after the spawn consolidation.
-- Removed a duplicated `fetch` action handler and the now-unused `readdir`/`MUTABLE` imports.
-- Verified end to end: all six tools, all `/api/dsh-subs/*` routes, the panel's extract action, and the
-  disabled-download guard.
-
-## 0.1.5
-
-- Retry through the real interpreter when a Microsoft Store venv launcher fails with
-  "Unable to create process": same packages, `PYTHONPATH` pointed at the venv's site-packages.
-- `fsAccess` now actually switches the write strategy (`direct` flag was out of scope) and falls back to
-  generate-then-move when the system refuses a direct write.
-- Export errors are returned instead of a bare `{ok:false}`.
-
-## 0.1.4
-
-- New `fsAccess` setting (`workspace` | `any`), selectable in the panel. `workspace` writes inside the workspace
-  and moves the result into the chosen folder; `any` writes straight into the target and falls back to the move
-  when the system refuses.
+# Changelog
 
 ## 0.1.3
 
-- Downloads and finished videos are moved into `deliverDir` by the host process (the sandboxed child cannot write
-  outside the workspace).
-- Fixed a scope bug (`dir2`) and a duplicated handler: the panel's `link` action now performs the same move as
-  `fetch`.
+Font subtitles become a first-class feature instead of an agent-only step.
+
+Translation inside the plugin:
+- 一键翻译: one panel click translates the whole .srt in the Host through `ctx.llm` (same provider and
+  credentials as the conversation). Batches, context window, wording style and glossary match `subtitle_job`,
+  and both share the same `<name>.srt.job.json` checkpoint, so a panel run and an agent run can hand off to
+  each other.
+- Auto start after extraction (`autoTranslate`, default on); the panel toggle turns it off.
+- 重新翻译 (`force`) rewrites the whole file in the current target language and style, behind a confirm dialog.
+- `translateConcurrency` (default 2, range 1–4): block queue plus a worker pool, with one serialized write chain
+  so concurrent batches cannot truncate the job file.
+- Pause now reaches translation: every batch boundary checks `PAUSE`, saves, and returns to `paused`.
+- Verify result and translationese statistics are rendered on the task card instead of sitting in the state JSON.
+- 看译文: bilingual preview, 20 cues a page with paging.
+- 自动起草术语表: samples 160 source cues, asks the model for `原文=译文` drafts, fills the glossary box.
+- Hard subtitles: `mux --hard` with `fontDir` (defaults to the Windows font folder).
+
+Delivery:
+- The translated file lands in `deliverDir` named after the video (`a.zh.srt`), so several jobs no longer
+  overwrite one shared `asr.zh.srt`. Soft/hard export copies both the source and the translated srt next to the
+  video.
+- Muxing prefers the bilingual file; before this it fed the original srt to ffmpeg and burned English into the
+  picture.
+- Fixed a scope bug (`name2` was declared inside the soft/hard branch and used outside it) that returned 500
+  after a successful mux, and gave the fallback path a video-based output name.
+
+Batch queue:
+- `queueAdd` / `queueList` / `queueRemove` / `queueClear`, persisted to `subs-state\queue.json`, running
+  extraction → translation → soft mux → delivery one video at a time.
+- `running` items are requeued when the plugin reloads; `startExtract` clears a stale `running` entry after
+  180 s without a state update, which is what a reload used to leave behind.
+
+Robustness:
+- Subtitle fingerprint plus target-language check: re-extracting or switching the target language invalidates the
+  old translations instead of pairing them with a shifted timeline or writing Chinese into `.en.srt`.
+- `subtitle_job` refuses to run while the panel is translating, so the two writers cannot interleave.
+- Translation parsing accepts `12. 译文` and `12、译文` as well as `12<TAB>译文`.
+
+Panel:
+- Settings splitted into four collapsible groups: 常用 / 翻译 / 识别微调 / 文件与输出, with B 站直取, 可选能力 and
+  环境体检 collapsing on their own; only 常用 starts open.
+- Doctor results are cached for 30 s, so the 2 s state poll no longer writes a probe file to disk every tick.
+- New controls: 自动翻译, 翻译并发, 转写分块, 硬字幕字体目录; new task-card buttons: 重新翻译, 压成硬字幕, 看译文.
 
 ## 0.1.2
 
-Everything below lands in one release:
+Published. Everything below ships in this version:
 
 - Downloads and finished videos move into `deliverDir`; new `fsAccess` switch chooses between
   generate-then-move (default) and writing straight into the target with automatic fallback.

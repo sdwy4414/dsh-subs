@@ -28,6 +28,17 @@ job 状态写在 `<name>.srt.job.json`。新对话里把同一个 srt 路径传�
 - `interval`：OCR 采样间隔。动画字幕 1 秒，字卡/PPT 5–8 秒。
 - `batch`：每批多少条。默认 60，长片别一次要 500 条。
 
+## 面板能自己做完，不必等 agent
+
+- **一键翻译**：面板按钮走 `action=translate`，在 Host 里用 `ctx.llm` 翻完整份字幕，和 `subtitle_job` 共用同一个 `<name>.srt.job.json` 断点。用户已经点了，就不用再调 `subtitle_job`——它此时会返回 `busy`。
+- **重新翻译**：带 `force`，按当前目标语言和口吻整份重写。
+- **压成软/硬字幕**：`export kind=soft|hard`。有 `.zh.srt` 就压双语，硬字幕用 `fontDir`（默认 Windows 字体目录）。
+- **批量队列**：`action=queueAdd`，面板「批量队列」块也能加。串行跑「取字 → 翻译 → 压软字幕」，成品和字幕按视频名放进 `deliverDir`。用户说「这些都排上」时用它，不要一个个人肉跑 `video_text`。
+
+## 并发与暂停
+
+`translateConcurrency` 默认 2（可调 1–4）：块队列加 worker 池，落盘串行化。暂停写 `PAUSE` 文件，翻译在批次边界停下并保住已完成条目；`resume` 清标记，再点一次「一键翻译」接着翻。
+
 ## 交付口径
 
 用户要的是能用的字幕，不是过程：给 `srt` 路径、句数、译文文件名，附一句 `subtitle_verify` 的结论。不要把整份字幕贴回对话里。

@@ -81,12 +81,34 @@ Everything is optional; a wrong key only warns.
 | `maxCue` | `8` | split cues longer than this |
 | `chunk` | `600` | ASR chunk size in seconds (pause boundary) |
 | `translateBatch` | `60` | cues per translation batch |
+| `autoTranslate` | `true` | start translating as soon as extraction writes an .srt |
+| `translateConcurrency` | `2` | translation batches in flight (1–4) |
+| `translateProvider`, `translateModel` | `deepseek-official`, `deepseek-flash` | route used by the panel's 一键翻译 |
+| `fontDir` | Windows font folder | fonts for hard-burned subtitles |
 | `deliverDir` | empty | where finished videos go; empty = beside the subtitle |
 | `glossary` | empty | `source=target` lines kept consistent across batches |
 | `priceInput`, `priceOutput` | 0 | currency per million tokens, for cost estimates only |
 | `allowFetch`, `allowLive`, `separate` | false | network download / live captions / vocal separation |
 | `cookiesFile`, `cookiesBrowser`, `maxHeight` | empty, empty, 1080 | Bilibili login and download height |
 | `timeoutMs` | 1800000 | per-call timeout |
+
+## Panel
+
+The sidebar panel can finish a video without talking to the agent:
+
+- **一键翻译** translates the whole .srt in the Host through DSH's own model service (`ctx.llm`), so it uses the
+  same provider and credentials as the conversation. It shares the `<name>.srt.job.json` checkpoint with
+  `subtitle_job`, so a panel run and an agent run can hand off to each other in either direction.
+- **重新翻译** rewrites the file in the current target language and wording style; **校验译文** runs the same hard
+  checks as `subtitle_verify`, and the verdict plus translationese statistics are shown on the task card.
+- **看译文** shows a bilingual preview 20 cues at a time; **自动起草术语表** samples the source and proposes
+  `source=target` lines for the glossary box.
+- **压成软字幕** / **压成硬字幕** mux the bilingual subtitle into the video; the translated srt and the source srt
+  are copied next to the video, named after it (`a.srt`, `a.zh.srt`, `a.zh-soft.mp4`).
+- **批量队列** takes several paths, one per line, and runs extraction → translation → soft mux → delivery one
+  video at a time, persisting the queue in `subs-state/queue.json`.
+
+Settings are grouped into 常用 / 翻译 / 识别微调 / 文件与输出; only 常用 is open at first.
 
 ## Bilibili
 
