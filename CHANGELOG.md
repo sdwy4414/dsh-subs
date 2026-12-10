@@ -1,5 +1,68 @@
 # Changelog
 
+## 0.1.7
+
+Translation stops being a fixed 60-cue loop, and the recognition layer stops trusting whisper's own
+segment boundaries. Both changes came out of the same 30-minute commentary video.
+
+- Batches are planned by output token budget instead of a cue count (`planBatches`, default 6000,
+  `translateBudgetTokens` in the panel). A 228-cue episode is one call instead of four, and neighbouring
+  cues no longer lose each other's context at a batch edge.
+- A refused or malformed batch is retried as two halves (`runBlockSafe`) down to 20 cues before it is
+  reported as failed. Measured on the same episode: one 228-cue call was refused, 114 + 114 both
+  succeeded.
+- The assistant turn is anchored with a one-line prefill (`prefill`, on by default). A provider that
+  rejects `assistant` messages turns the layer off for the rest of the job instead of retrying it.
+- Standing instructions are injected into the translation system prompt from `$DSH_HOME/prompt-inject.md`
+  (`operatorPrompt`), so a translation started from the panel carries the same stance as a fresh
+  conversation. The built-in system prompt keeps only role, "text in, text out" and the output format.
+- Every model call is recorded on the job: `{at, provider, model, ms, inChars, outChars, usage, error}`,
+  last 20 kept, three shown on the card next to a permanent "翻译模型" line. Panel and tool runs are
+  finally distinguishable.
+- Translation can run in a visible session (`translateInSession`): a real session
+  `字幕翻译 · <title>` is created from the `dsh-subs-translate` preset, driven through `followup`, and
+  its events collected until the batch is answered. Off by default.
+- Cue boundaries follow words, not whisper's segments: `word_timestamps` plus `group_words` break at
+  `。！？.!?…`, prefer `、，,;；：` when the character budget is hit, and never split a Latin word.
+  The 977 episode went from 37 cues to 29, with cut points on sentence ends.
+- Japanese no longer splits inside a word at the character limit — it backs off to the nearest comma.
+- ASR decodes per VAD block (`asrMode=vad`, default): blocks of at most 25 s with 0.25 s of padding,
+  timestamps restored from each block's offset. Whisper silently skipped whole 30 s windows in the old
+  one-shot mode and lost 1012 s of dialogue; coverage went 51% → 59% at a cost of about 27% runtime.
+- Repeated lines are dropped (`drop_repeats`): the same long sentence (≥12 characters) twice within 90 s.
+  Chasing coverage had made whisper repeat a line it was unsure about, and a repeated line is worse than
+  a missing one.
+- Long swallowed passages are re-transcribed in place (`resplit_long_cues`): a cue longer than twice the
+  cue limit with under two characters per second is decoded again with a 120 ms VAD threshold, budget
+  300 s and at most eight windows, and spent windows are remembered in `asr.resplit.json`. One 110 s
+  passage became 12 cues / 26 characters.
+- OCR no longer splices the same line twice where burnt-in text and ASR overlap
+  (`mark_cross_script_dup`): a Latin cue that came from gap-filling and overlaps an ASR cue by ≥0.6 s or
+  abuts it within 0.35 s is removed, the removed cues are written to `<stem>.dup.srt`, and ASR cues are
+  never deleted. `dupPolicy` switches it to `mark` or `off`.
+- The OCR band is parsed in one place (`parse_band`): clamped to 0–1, swapped when reversed, dropped when
+  narrower than 2%, `None` for non-numeric input. A bad band used to reach `ffmpeg -vf crop` and fail the
+  whole job.
+- OCR junk is filtered: pure digit runs and mixed strings with ≤3 letters plus digits and kana
+  (`02a8r!ち。`, `1212131314141515`) are dropped instead of being translated.
+- The watermark is stripped on the whole-video OCR path too, not only on gap filling, so `@GasprArt`
+  never reaches a subtitle or the translator.
+- Job keys carry a path hash: two videos with the same filename in different folders no longer share one
+  task record and one state file.
+- `fmt_ts` (Python) had the same millisecond overflow as `srt.js` — `00:00:01,1000` — fixed and pinned
+  with five regression cases. `appendLog(srt, …)` resolved a different job key than the video path and
+  wrote translation logs into an orphan file the panel could not see.
+- `extras.py` honours `config.ffmpegPath`; a soft-subtitle mux maps `0:v:0`, `0:a?` and `1:0` separately
+  instead of `-map 0 -map 1 -c:s mov_text`, which dragged the source's own subtitle track along.
+- VAD coverage is measured against VAD speech time, not the whole file: a 977 run was reported as 11%
+  coverage over 67 s of speech and triggered a 448 s no-VAD retry that found nothing.
+- `resplit_long_cues` also runs when the long-cue heuristic fires; `parse_band` and the new thresholds all
+  reach Python through `buildArgs`, which the 0.1.5 `--no-vad` bug showed is easy to forget.
+- `scripts/regress.py`: 66 assertions in 0.4 s over timestamps, band parsing, VAD block maths, repeats,
+  interjections and `keep_segment`.
+- `scripts/audit.py`: measures missed speech against Silero VAD and classifies every gap by
+  re-transcribing it — genuinely missing dialogue / non-speech / hallucinated repeat.
+
 ## 0.1.6
 
 Making the plugin survivable on a machine that has never run it before. The previous versions assumed the

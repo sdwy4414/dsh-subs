@@ -1,4 +1,4 @@
-﻿# -*- coding: utf-8 -*-
+# -*- coding: utf-8 -*-
 """extras.py — 字幕带的自动检测、格式转换/平移/合并、压片、网上下载、实时字幕、人声分离。
 
 主流程留在 subs.py 里；这里只放"可选的第二条腿"：
@@ -189,9 +189,14 @@ def do_mux(subs, video: Path, srt: Path, out: Path, hard: bool, lang="chi", font
                "-vf", vf, "-c:v", "libx264", "-crf", "20", "-preset", "veryfast",
                "-c:a", "copy", "-movflags", "+faststart", str(out)]
     else:
-        cmd = [subs.ffmpeg_exe({}), "-hide_banner", "-loglevel", "error", "-y", "-i", str(video),
-               "-i", str(srt), "-map", "0", "-map", "1", "-c", "copy",
-               "-c:s", "mov_text", "-metadata:s:s:0", "language=%s" % lang, str(out)]
+        # 只取源的视频+音频，再加新字幕这一条。
+        # 原来的 `-map 0 -map 1` 会把源文件自带的字幕轨一起带上，`-c:s mov_text`
+        # 又强转所有字幕轨（PGS 图形字幕直接失败），`-metadata:s:s:0` 还会标错轨。
+        cmd = [subs.ffmpeg_exe({}), "-hide_banner", "-loglevel", "error", "-y",
+               "-i", str(video), "-i", str(srt),
+               "-map", "0:v:0", "-map", "0:a?", "-map", "1:0",
+               "-c:v", "copy", "-c:a", "copy", "-c:s", "mov_text",
+               "-metadata:s:s:0", "language=%s" % lang, str(out)]
     subs.run(cmd)
     return {"status": "applied", "out": str(out), "hard": bool(hard),
             "bytes": out.stat().st_size if out.exists() else 0}

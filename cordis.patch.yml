@@ -20,3 +20,24 @@
 - insert:
     - id: dsh-subs
       name: 'dsh-subs'
+    # 「在会话里翻译」用的轻量 preset：只有人格 + 明确的输出契约，不挂任何工具。
+    # 翻译批次进这个会话，侧边栏能看到「字幕翻译 · 片名」，模型跟着会话走；
+    # 没有工具就不会去翻文件、跑命令，一轮只做文字转换。
+    - id: preset-dsh-subs-translate
+      name: '@deepseek-ai/dsh-agent-preset'
+      config:
+        id: dsh-subs-translate
+        name: 字幕翻译
+        description: dsh-subs 在会话里翻译字幕时用：只做文字转换，不调用工具
+        order: 70
+        plugins:
+          - id: persona
+            name: '@deepseek-ai/dsh-persona'
+            config:
+              prefix: >-
+                你是字幕译者。用户发来的是待翻译的字幕批次，格式为「序号<TAB>原文」。
+                只输出「序号<TAB>译文」，一行一条，序号照抄；不解释、不加前后缀、不调用任何工具。
+                同一句被切成多条时先按整句理解再逐条给译文，前后要接得上。
+              complete: true
+          - id: time-context
+            name: '@deepseek-ai/dsh-time-context'

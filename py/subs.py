@@ -1,4 +1,4 @@
-﻿# -*- coding: utf-8 -*-
+# -*- coding: utf-8 -*-
 """subs.py — dsh-subs 的本地取字后端（PyAV + ffmpeg + faster-whisper + rapidocr）。
 
 子命令：
@@ -29,6 +29,10 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 import extras  # noqa: E402  （同目录的可选能力，全是“缺依赖就明说”的那种）
 
 _detector = None
+
+# OCR 语言探测结果缓存：同一条片子补洞时要开好几个窗口，
+# 每个窗口都重新加载 zh + ja 两个引擎探测一遍纯属浪费（实测每轮 30-60 秒）。
+_OCR_LANG_CACHE = {}
 
 
 def _det():
@@ -81,7 +85,13 @@ def emit(**kw):
 
 
 # ---------------- ffmpeg / 容器 ----------------
-def ffmpeg_exe(cfg):
+_LAST_CFG = {}
+
+
+def ffmpeg_exe(cfg=None):
+    """cfg 为空时用最近一次解析出来的配置：extras.py 里调用时手里没有 cfg，
+    以前传空字典会静默忽略用户配置的 ffmpegPath，永远走 imageio 自带的那个。"""
+    cfg = cfg or _LAST_CFG
     if cfg.get("ffmpegPath"):
         return cfg["ffmpegPath"]
     import imageio_ffmpeg
@@ -136,9 +146,12 @@ def probe(path: Path):
 
 # ---------------- SRT ----------------
 def fmt_ts(t):
-    t = max(0.0, t)
-    h, m, s = int(t // 3600), int(t % 3600 // 60), int(t % 60)
-    ms = int(round((t - int(t)) * 1000))
+    # 毫秒取整会到 1000（1.9996 → ",1000"），SRT 里毫秒上限 999，
+    # 所以整体按毫秒取整再拆开，不能先取整秒再单独算毫秒
+    total = int(round(max(0.0, t) * 1000))
+    h, rem = divmod(total, 3600000)
+    m, rem = divmod(rem, 60000)
+    s, ms = divmod(rem, 1000)
     return "%02d:%02d:%02d,%03d" % (h, m, s, ms)
 
 
@@ -166,7 +179,14 @@ def split_long(s, e, text, max_dur=8.0):
     elif not re.search(r"[\u3040-\u30ff\u4e00-\u9fff]", text):
         # 拉丁文字按词切，别把 "strangers" 切成 "stran"/"gers"
         words = text.split(" ")
-        per = max(1, round(len(words) / parts))
+        # 用 ceil 而不是 round：round(4/3) 得 1，会把 "The suite is pretty!"
+        # 切成 4 条单词，而且无视 parts 的上限（实测 4 个单词铺满了 32 秒的四个窗口）
+        if len(words) >= 2:
+            # 每片至少 2 个词；3 个词的句子就该整条留着，不该切出 "already." 这种半句
+            parts = min(parts, max(1, len(words) // 2))
+            per = max(2, -(-len(words) // parts))
+        else:
+            per = 1
         chunks = [" ".join(words[i:i + per]) for i in range(0, len(words), per)]
     else:
         n = len(text)
@@ -285,19 +305,45 @@ MODEL_BY_LANG = {"ja": "medium", "en": "small", "zh": "small"}
 
 
 def detect_lang(audio, vroot, cfg):
-    """用前 60 秒判语言；检测用小模型，避免为了一次探测就加载大模型。"""
+    """用「最热闹的几段 60 秒」判语言；检测用小模型，避免为了一次探测就加载大模型。
+
+    以前固定拿前 60 秒：录屏和 B 站片头常是大段静音或音乐，探出来是 `nn 0.36`
+    这种垃圾，整片就按错的语言硬解。改成取 3 个互不重叠的高能量窗口分别探，
+    取把握最大的那个结果——30 分钟的片子里，最热闹的 60 秒很可能是音乐，
+    只看一个窗口照样会错。
+    """
     from faster_whisper import WhisperModel
-    probe = audio[: 16000 * 60]
-    if len(probe) < 16000:
+    win = 16000 * 60
+    if len(audio) < 16000:
         return "auto", 0.0
+    if len(audio) <= win:
+        windows = [audio]
+    else:
+        import numpy as np
+        scored = []
+        for start in range(0, len(audio) - win + 1, win):
+            chunk = audio[start:start + win]
+            rms = float(np.sqrt(np.mean(np.square(np.asarray(chunk, dtype="float32")))))
+            scored.append((rms, start))
+        scored.sort(reverse=True)
+        windows = [audio[s:s + win] for _r, s in scored[:3]]
     model = WhisperModel("small", device="cpu", compute_type="int8", download_root=str(vroot),
                          cpu_threads=int(cfg.get("threads") or max(4, (os.cpu_count() or 8) - 1)))
-    try:
-        _segs, info = model.transcribe(probe, language=None, vad_filter=False, beam_size=1)
-        return (info.language or "auto"), float(getattr(info, "language_probability", 0.0) or 0.0)
-    except Exception as exc:
-        log("[asr] language detect failed:", exc)
-        return "auto", 0.0
+    best = ("auto", 0.0)
+    for probe in windows:
+        try:
+            _segs, info = model.transcribe(probe, language=None, vad_filter=False, beam_size=1)
+            lang = info.language or "auto"
+            prob = float(getattr(info, "language_probability", 0.0) or 0.0)
+            log("[asr] lang probe %s %.2f" % (lang, prob))
+            if prob > best[1]:
+                best = (lang, prob)
+            # 已经很确定就别再探第二个窗口：每个窗口约 15 秒，短片上这笔开销很显眼
+            if best[1] >= 0.75:
+                break
+        except Exception as exc:
+            log("[asr] language detect failed:", exc)
+    return best
 
 
 def local_model_dir(vroot, name):
@@ -330,12 +376,34 @@ def model_available(vroot, name):
     return False
 
 
+def model_ready(vroot, picked):
+    """picked 可能是模型名，也可能是 local_model_dir() 返回的绝对路径。
+
+    0.1.6 的守卫只认模型名，拿绝对路径去 model_available() 里拼
+    `models--Systran--faster-whisper-<路径>`，恒不存在，于是手放 `<name>-ct2`
+    目录的机器上 ASR 被静默跳过、整片退化成 OCR。这里先把绝对路径认掉。
+    """
+    if not picked:
+        return False
+    try:
+        p = Path(picked)
+        mb = p / "model.bin"
+        if p.is_dir() and mb.exists() and mb.stat().st_size > 1024 * 1024:
+            return True
+    except OSError:
+        pass
+    return model_available(vroot, picked)
+
+
 def pick_model(lang, prob, cfg, vroot):
     """按语言自动选档；目标模型没下载好就退回 small，不在这里等下载。"""
     if cfg.get("autoModel") is False:
         return cfg.get("whisperModel") or "small", "config"
-    wanted = MODEL_BY_LANG.get(lang) if prob >= 0.6 else "medium"
-    wanted = wanted or "medium"
+    if lang in (None, "", "auto") or prob < 0.4:
+        # 语言都没判准，就别拿 medium 去硬解整片：用配置里的默认档，省一大截时间
+        wanted = cfg.get("whisperModel") or "small"
+    else:
+        wanted = MODEL_BY_LANG.get(lang) or "medium"
     local = local_model_dir(vroot, wanted)
     if local:
         return local, "local:%s(%s)" % (wanted, lang)
@@ -349,24 +417,39 @@ def pick_model(lang, prob, cfg, vroot):
 
 def is_filler(text, lang, dur):
     """纯拟声/喘息判据：短词给更长时间容差，因为喘息常被切成 2 秒一条。"""
-    t = (text or "").strip()
+    # 标点和空白要先剥掉：ASR 给的是 "AHH."，"^a+h+$" 会因为句号对不上，
+    # 于是整段的拟声全漏网（实测一条 18 秒的段里连出 10 条 "AHH."）
+    t = (text or "").strip().strip(".,!?;:…、。！？，")
     if not t or len(t) > 6:
         return False
     pat = FILLER_PATTERNS.get(lang)
-    if not (pat and pat.match(t)):
+    if not pat or not pat.match(t):
         return False
-    return dur < (3.0 if len(t) <= 4 else 1.5)
+    # 整条都是拟声就直接丢，不看时长：whisper 会把 6 秒的 "Ahh..." 当成一条，
+    # 以前按时长门槛判断，这类被拉长的拟声反而漏网。
+    return True
 
 
 def keep_segment(seg, lang, cfg):
-    """丢掉「模型自己都说这段没语音」和「纯喘息」的条目，避免没说话却冒字幕。"""
+    """丢掉「纯喘息」和「没话说却冒出来的噪声字幕」。
+
+    以前只看 `no_speech_prob`：超过阈值就整段扔。这个概率是 whisper 自己报的
+    「这段没人说话」，在音乐铺底、喘息多、人声偏轻的素材上完全不可靠——
+    实测 30 分钟英文片，66 段被判 >0.6 全部丢掉，正好丢了 516 秒真台词
+    （`No, sweetie, I want to go all the way.` 这种整句）。
+    现在要求两个信号同时成立才丢：文本短 + 模型说没人说话。
+    带完整句子的段落一律保留，宁可多留一条噪声字幕，不许吃台词。
+    """
     if cfg.get("dropNonSpeech") is False:
         return True
-    no_speech = float(getattr(seg, "no_speech_prob", 0.0) or 0.0)
-    if no_speech > float(cfg.get("noSpeechThreshold") or 0.6):
+    txt = (seg.text or "").strip()
+    if not txt:
         return False
     dur = float(seg.end) - float(seg.start)
-    if is_filler(seg.text, lang, dur):
+    if is_filler(txt, lang, dur):
+        return False
+    no_speech = float(getattr(seg, "no_speech_prob", 0.0) or 0.0)
+    if no_speech > float(cfg.get("noSpeechThreshold") or 0.6) and len(norm(txt)) < 12:
         return False
     return True
 
@@ -379,6 +462,216 @@ def read_wav16k(path: Path):
         ch, raw = w.getnchannels(), w.readframes(w.getnframes())
     data = np.frombuffer(raw, dtype=np.int16).astype(np.float32) / 32768.0
     return data.reshape(-1, ch).mean(axis=1) if ch > 1 else data
+
+
+def resplit_long_cues(video, od, cfg, model, audio, cues, want, off=0.0,
+                      max_windows=3, budget=150.0, min_sec=30.0):
+    """whisper 偶尔把几十上百秒的音频压成一句短话（"250.6→360.1 やば、深いすぎる"）。
+
+    split_long 只能切时长、切不开内容，throttle 又只把显示截到 6 秒，
+    于是那 100 秒的中间是真的没有字幕。这里对这类窗口把音频就地再切一扁，
+    用更紧的 VAD（120 ms 静音、0.35 阈值）重转，转出更多内容才替换。
+
+    成本控制：只处理超过 min_sec 的段，长的先做，最多 max_windows 个窗口、
+    总共 budget 秒音频。977 实测原阈值（16 秒起、预算 300 秒）会命中 6 个窗口、
+    吃掉 8 分钟，而多出来的多数是几秒钟的碎片——不值。
+    重转过的窗口记在 asr.resplit.json 里，重跑不再花第二遍时间。
+    """
+    max_cue = float(cfg.get("maxCue") or 8.0)
+    marker = od / "asr.resplit.json"
+    try:
+        seen = set(json.loads(marker.read_text(encoding="utf-8")).get("windows", []))
+    except Exception:
+        seen = set()
+
+    def key_of(s, e):
+        return "%.1f-%.1f" % (s, e)
+
+    cands = []
+    for idx, (s, e, t) in enumerate(cues):
+        dur = e - s
+        if dur < min_sec:
+            continue
+        key = key_of(s, e)
+        if key in seen:
+            continue
+        chars = len(norm(t))
+        if chars / dur >= 2.0:
+            continue
+        cands.append((dur, idx, s, e, t, key))
+    cands.sort(reverse=True)  # 最长的先做：收益最大，预算先用在这里
+    fixed, spent, done = {}, 0.0, []
+    for (dur, idx, s, e, t, key) in cands:
+        if len(done) >= max_windows or spent + dur > budget:
+            continue
+        a = int(max(0.0, s - off) * 16000)
+        b = int(max(0.0, e - off) * 16000)
+        if b - a < 16000 or b > len(audio):
+            continue
+        try:
+            part, _info = model.transcribe(
+                audio[a:b], language=None if want in (None, "", "auto") else want,
+                vad_filter=True,
+                vad_parameters={"min_silence_duration_ms": 120, "threshold": 0.35},
+                beam_size=5, condition_on_previous_text=False)
+            piece = []
+            for seg in part:
+                # 原路径有拟声/无语音过滤，这里漏掉的话うぅん・ん・あああ会成群写进去
+                if not keep_segment(seg, want, cfg):
+                    continue
+                txt = (seg.text or "").strip()
+                if not txt:
+                    continue
+                piece.extend(split_long(round(seg.start + s, 2), round(seg.end + s, 2), txt, max_cue))
+        except Exception as exc:
+            log("[asr] resplit %.1f-%.1f failed: %s" % (s, e, exc))
+            continue
+        spent += dur
+        done.append(key)
+        got = sum(len(norm(x[2])) for x in piece)
+        if len(piece) > 1 and got > len(norm(t)) * 1.2:
+            fixed[s] = piece
+            log("[asr] resplit %.1f-%.1f: 1 cue %d 字 -> %d cue %d 字"
+                % (s, e, len(norm(t)), len(piece), got))
+        else:
+            # 重转也没多出来：记下别再花第二遍，但别当成"修好了"
+            log("[asr] resplit %.1f-%.1f: no more text, keeping original" % (s, e))
+    if not done:
+        return cues
+    out = []
+    for (s, e, t) in cues:
+        out.extend(fixed.get(s) or [(s, e, t)])
+    try:
+        marker.write_text(json.dumps({"windows": sorted(seen | set(done))}, ensure_ascii=False),
+                          encoding="utf-8")
+    except Exception:
+        pass
+    return out
+
+
+def merge_blocks(regions, dur, pad=0.25, join_gap=0.4, max_block=25.0):
+    """把 VAD 给的语音区间垫边、合并、切成 ≤max_block 秒的块（纯数学，好测）。"""
+    out = []
+    for s0, e0 in regions:
+        s = max(0.0, s0 - pad)
+        e = min(dur, e0 + pad)
+        if e - s < 0.2:
+            continue
+        if out and s - out[-1][1] <= join_gap:
+            out[-1] = (out[-1][0], e)
+        else:
+            out.append((s, e))
+    blocks = []
+    for s, e in out:
+        while e - s > max_block:
+            blocks.append((round(s, 3), round(s + max_block, 3)))
+            s += max_block
+        if e - s > 0.1:
+            blocks.append((round(s, 3), round(e, 3)))
+    return blocks
+
+
+def _is_cjk(text):
+    return bool(re.search(r"[\u3040-\u30ff\u4e00-\u9fff]", text or ""))
+
+
+def group_words(words, base=0.0, max_cue=6.0, cjk_chars=18, latin_chars=42):
+    """按词级时间戳重新切行：一行一意，不把一个词劈到两行。
+
+    whisper 给的 segment 是按算法窗口切的，切点常落在句子中间（"超能/力"、"The" / "suite"）。
+    打开 word_timestamps 后每个词都有精确起止，这里自己组行：
+    到句末标点就断；没标点则按"一条不超过 18 个汉字 / 42 个拉丁字符、时长不超过 max_cue"断。
+    """
+    lines, cur = [], []
+
+    def join(ws):
+        parts = [w.word for w in ws if (w.word or "").strip()]
+        if not parts:
+            return ""
+        if any(_is_cjk(p) for p in parts):
+            return "".join(parts).strip()
+        return " ".join(p.strip() for p in parts).strip()
+
+    for w in words:
+        t = w.word or ""
+        if not t.strip():
+            continue
+        if cur:
+            chars = sum(len(x.word.strip()) for x in cur) + len(t.strip())
+            limit = cjk_chars if _is_cjk(t) else latin_chars
+            if (w.end - cur[0].start) > max_cue or chars > limit:
+                # 断行优先落在顿号/逗号处：日文是字符级 token，
+                # 按字数硬切会把「水をあた|えてはならない」劈成两半
+                cut = None
+                for k in range(len(cur) - 1, max(-1, len(cur) - 8), -1):
+                    if cur[k].word.strip().endswith(("、", "，", ",", ";", "；", "：", ":")):
+                        cut = k + 1
+                        break
+                if cut and 0 < cut < len(cur):
+                    lines.append(cur[:cut])
+                    cur = cur[cut:]
+                else:
+                    lines.append(cur)
+                    cur = []
+        cur.append(w)
+        if t.strip().endswith(("。", "！", "？", ".", "!", "?", "…", "」", "』", "”")):
+            lines.append(cur)
+            cur = []
+    if cur:
+        lines.append(cur)
+    out = []
+    for c in lines:
+        text = join(c)
+        if text:
+            out.append((round(c[0].start + base, 2), round(max(c[-1].end, c[0].start + 0.4) + base, 2), text))
+    return out
+
+
+def cues_from_segment(seg, base=0.0, max_cue=6.0):
+    """一个 segment → 若干条字幕。有词级时间戳就按词切，没有就退回按字数比例切。"""
+    words = getattr(seg, "words", None)
+    if words:
+        got = group_words(words, base=base, max_cue=max_cue)
+        if got:
+            return got
+    txt = (seg.text or "").strip()
+    if not txt:
+        return []
+    return split_long(round(seg.start + base, 2), round(seg.end + base, 2), txt, max_cue)
+
+
+def vad_blocks(audio, min_silence_ms=300, threshold=0.5, pad=0.25, join_gap=0.4, max_block=25.0):
+    """把音频切成「只含语音」的块，每块带 pad 秒前后垫。
+
+    用途见 do_asr 的 vad 分支：不把整段长音频一次性交给 whisper，避免它整窗跳过。
+    """
+    from faster_whisper.vad import VadOptions, get_speech_timestamps
+    dur = len(audio) / 16000.0
+    raw = get_speech_timestamps(
+        audio, VadOptions(min_silence_duration_ms=min_silence_ms, threshold=threshold))
+    return merge_blocks([(r["start"] / 16000.0, r["end"] / 16000.0) for r in raw], dur,
+                        pad=pad, join_gap=join_gap, max_block=max_block)
+
+
+def drop_repeats(cues, window=90.0, min_len=12):
+    """去掉 90 秒内原样复读的条目。
+
+    whisper 在音乐/喘息为主的片段上会循环复读：实测一段 61 秒的窗口里
+    「No, sweetie, I want to go all the way.」在 1129 和 1147 各出一次，
+    翻出来就是同一句字幕连播两遍。只比对长度 ≥min_len 的规范化文本，
+    短句（"No!" "What?"）是正常重复，不动。
+    """
+    kept, recent = [], []
+    for (s, e, t) in cues:
+        key = norm(t)
+        if len(key) >= min_len:
+            recent = [(ss, kk) for ss, kk in recent if s - ss <= window]
+            if any(kk == key for _ss, kk in recent):
+                log("[asr] dropped repeat at %.1fs: %s" % (s, t[:40]))
+                continue
+            recent.append((s, key))
+        kept.append((s, e, t))
+    return kept
 
 
 def do_asr(video: Path, od: Path, cfg, lang, model_name, start=None, end=None, vad=None):
@@ -409,11 +702,17 @@ def do_asr(video: Path, od: Path, cfg, lang, model_name, start=None, end=None, v
     prob = 1.0
     if want is None:
         want, prob = detect_lang(audio, vroot, cfg)
+        if want in (None, "", "auto") or prob < 0.4:
+            # 判不准就别硬指定：拿 nn/en 这类结果去强制解码，整片都是错的。
+            # 0.4 以上还是信 top-1：实测一部纯英文片只给到 0.58，
+            # 卡在 0.6 会让它退化成"每 30 秒自己猜"，既慢又容易中途漂移。
+            log("[asr] language uncertain (%s %.2f), letting whisper decide per segment" % (want, prob))
+            want, prob = None, 0.0
     picked, why = pick_model(want, prob, cfg, vroot)
     if model_name and cfg.get("autoModel") is False:
         picked = model_name
     log("[asr] lang=%s(%.2f) model=%s (%s) threads=%s" % (want, prob, picked, why, cfg.get("threads")))
-    if not model_available(vroot, picked):
+    if not model_ready(vroot, picked):
         # 没有模型就别往下走：WhisperModel 会去联网下载，在国内只会挂到超时
         return {"status": "skipped", "reason": "model-missing", "model": picked,
                 "hint": "语音模型 %s 没有下载（small 464 MB，medium 1.46 GB）。"
@@ -423,9 +722,6 @@ def do_asr(video: Path, od: Path, cfg, lang, model_name, start=None, end=None, v
     use_vad = bool(cfg.get("vad", True)) if vad is None else bool(vad)
     # 日语连读多，静音阈值放短些，少把一句话劈成两半
     vad_params = {"min_silence_duration_ms": 200 if want == "ja" else 300, "threshold": 0.5}
-    segs, inf = model.transcribe(audio, language=None if want in (None, "", "auto") else want,
-                                 vad_filter=use_vad, vad_parameters=vad_params if use_vad else None,
-                                 beam_size=5, condition_on_previous_text=False)
     off = start or 0.0
     cues = []
     seen = 0
@@ -434,7 +730,68 @@ def do_asr(video: Path, od: Path, cfg, lang, model_name, start=None, end=None, v
     progress("asr", 0, round(audio_dur, 1))
     pause_file = od / "PAUSE"
     chunk = float(cfg.get("chunk") or 0)
-    if chunk > 0:
+    lang_arg = None if want in (None, "", "auto") else want
+    # 词级时间戳会让识别慢约 8%，但换来自定义的切行（不把词劈开、到句号就断）
+    use_words = cfg.get("wordTimestamps") is not False
+
+    mode = str(cfg.get("asrMode") or "vad").lower()
+    cov_base = audio_dur
+    if vad is False:
+        # 调用方明确要求关掉 VAD：这时按区间切块就自相矛盾了，退回固定分块
+        mode = "chunk" if chunk > 0 else "full"
+
+    if mode == "vad":
+        # 按 VAD 语音区间切块解码。why：整段长音频交给 whisper 时，它会对某些
+        # 30 秒窗口自己判"没人说话"然后整窗跳过——实测一部 30 分钟英文片因此丢了
+        # 1012 秒台词（`No, sweetie, I want to go all the way.` 这种整句）。
+        # 把每块裁成"纯语音 + 0.25 秒垫"再解码，模型没有机会跳过。
+        ckpt_path = od / "asr.chunks.json"
+        st = None
+        try:
+            prev = json.loads(ckpt_path.read_text(encoding="utf-8"))
+            if prev.get("mode") == "vad":
+                st = prev
+        except Exception:
+            st = None
+        blocks = vad_blocks(audio, min_silence_ms=200 if want == "ja" else 300)
+        speech = sum(e - s for s, e in blocks)
+        log("[asr] VAD 切块 %d 个，语音 %.0f 秒 / 音频 %.0f 秒" % (len(blocks), speech, audio_dur))
+        # 覆盖率的分母改成"VAD 判定的语音秒数"，不是全片时长。
+        # 用全片时长会把"本来就没多少语音"的片子算成覆盖不足，
+        # 进而触发一次昂贵且必然无用的关 VAD 重跑（977 就这么被重跑了整片）。
+        cov_base = speech or audio_dur
+        done_n = int(st.get("done") or 0) if st else 0
+        cues = [(c[0], c[1], c[2]) for c in (st.get("cues") or [])] if st else []
+        if done_n:
+            log("[asr] 从第 %d 块继续（共 %d 块）" % (done_n + 1, len(blocks)))
+        for i in range(done_n, len(blocks)):
+            if pause_file.exists():
+                write_srt(cues, srt_path(video, od))
+                ckpt_path.write_text(json.dumps({"mode": "vad", "done": i, "cues": cues},
+                                                ensure_ascii=False), encoding="utf-8")
+                return {"status": "paused", "engine": "asr", "srt": str(srt_path(video, od)),
+                        "cues": len(cues), "doneSeconds": round(blocks[i][0], 1),
+                        "note": "已暂停；再次调用会在断点继续"}
+            bs, be = blocks[i]
+            clip = audio[int(bs * 16000): int(be * 16000)]
+            if len(clip) < 1600:
+                continue
+            part, _info = model.transcribe(clip, language=lang_arg, vad_filter=False,
+                                           beam_size=5, condition_on_previous_text=False,
+                                           word_timestamps=use_words)
+            for s in part:
+                if not keep_segment(s, want, cfg):
+                    dropped += 1
+                    continue
+                cues.extend(cues_from_segment(s, base=bs + off,
+                                              max_cue=float(cfg.get("maxCue") or 8.0)))
+            progress("asr", round(min(be, audio_dur), 1), round(audio_dur, 1))
+            if (i + 1) % 5 == 0 or i + 1 == len(blocks):
+                write_srt(cues, srt_path(video, od))
+                ckpt_path.write_text(json.dumps({"mode": "vad", "done": i + 1, "cues": cues},
+                                                ensure_ascii=False), encoding="utf-8")
+        progress("asr", round(audio_dur, 1), round(audio_dur, 1))
+    elif chunk > 0:
         # 分块转写：每块结束写一次 srt 并落 checkpoint，块与块之间响应暂停。
         ckpt_path = od / "asr.chunks.json"
         try:
@@ -453,18 +810,17 @@ def do_asr(video: Path, od: Path, cfg, lang, model_name, start=None, end=None, v
                         "note": "已暂停；再次调用会在断点继续"}
             end_at = min(audio_dur, pos + chunk)
             a, b = int(pos * 16000), int(end_at * 16000)
-            part, _info = model.transcribe(audio[a:b], language=None if want in (None, "", "auto") else want,
+            part, _info = model.transcribe(audio[a:b], language=lang_arg,
                                            vad_filter=use_vad,
                                            vad_parameters=vad_params if use_vad else None,
-                                           beam_size=5, condition_on_previous_text=False)
+                                           beam_size=5, condition_on_previous_text=False,
+                                           word_timestamps=use_words)
             for s in part:
                 if not keep_segment(s, want, cfg):
                     dropped += 1
                     continue
-                txt = (s.text or "").strip()
-                if txt:
-                    cues.extend(split_long(round(s.start + off + pos, 2), round(s.end + off + pos, 2), txt,
-                                            float(cfg.get("maxCue") or 8.0)))
+                cues.extend(cues_from_segment(s, base=pos + off,
+                                              max_cue=float(cfg.get("maxCue") or 8.0)))
             pos = end_at
             write_srt(cues, srt_path(video, od))
             ckpt_path.write_text(json.dumps({"cues": cues, "doneSeconds": pos}, ensure_ascii=False),
@@ -473,26 +829,36 @@ def do_asr(video: Path, od: Path, cfg, lang, model_name, start=None, end=None, v
         progress("asr", round(audio_dur, 1), round(audio_dur, 1))
     else:
         progress("asr", 0, round(audio_dur, 1))
+        segs, inf = model.transcribe(audio, language=lang_arg, vad_filter=use_vad,
+                                     vad_parameters=vad_params if use_vad else None,
+                                     beam_size=5, condition_on_previous_text=False,
+                                     word_timestamps=use_words)
         for s in segs:
             seen += 1
             if not keep_segment(s, want, cfg):
                 dropped += 1
                 continue
-            txt = (s.text or "").strip()
-            if txt:
-                cues.extend(split_long(round(s.start + off, 2), round(s.end + off, 2), txt,
-                                        float(cfg.get("maxCue") or 8.0)))
+            cues.extend(cues_from_segment(s, base=off, max_cue=float(cfg.get("maxCue") or 8.0)))
             if seen % 10 == 0:
                 progress("asr", round(min(s.end, audio_dur), 1), round(audio_dur, 1))
         progress("asr", round(audio_dur, 1), round(audio_dur, 1))
+    if cues and len(audio) and cfg.get("resplitLong") is not False:
+        cues = resplit_long_cues(video, od, cfg, model, audio, cues, want, off=off)
+    if cues and cfg.get("dropRepeats") is not False:
+        before = len(cues)
+        cues = drop_repeats(cues)
+        if len(cues) != before:
+            log("[asr] dropped %d repeated cue(s)" % (before - len(cues)))
     if dropped:
         log("[asr] dropped %d segment(s) as non-speech/filler" % dropped)
     srt = write_srt(cues, srt_path(video, od))
     covered = sum(max(0.0, e - s) for s, e, _ in sorted(cues))
     return {"status": "applied", "engine": "asr", "srt": str(srt), "cues": len(cues),
             "language": want, "langProb": round(prob, 3), "model": picked, "dropped": dropped,
-            "coverage": round(covered / audio_dur, 3) if audio_dur else 0.0,
+            "mode": mode,
+            "coverage": round(covered / cov_base, 3) if cov_base else 0.0,
             "audioSeconds": round(audio_dur, 1),
+            "speechSeconds": round(cov_base, 1) if mode == "vad" else None,
             "speechRatio": round(speech_activity(audio), 3)}
 
 
@@ -649,44 +1015,79 @@ def sample_band(video: Path, od: Path, cfg, interval, crop, start, end, band=Non
     return sorted(tmp.glob("b_*.jpg"))
 
 
+_ENGINE_CACHE = {}
+
+
 def make_engine(lang, cfg):
+    """引擎按语言复用：构造函数要加载 ONNX 模型，补洞时 8 个空档各建一次纯属浪费。"""
+    key = (lang or "zh",
+           str(cfg.get("ocrJpModel") or ""), str(cfg.get("ocrJpDict") or ""))
+    if key in _ENGINE_CACHE:
+        return _ENGINE_CACHE[key]
     if lang == "ja":
-        return JapanCRNN(Path(cfg["ocrJpModel"]), Path(cfg["ocrJpDict"]))
-    return RapidCJK()
+        eng = JapanCRNN(Path(cfg["ocrJpModel"]), Path(cfg["ocrJpDict"]))
+    else:
+        eng = RapidCJK()
+    _ENGINE_CACHE[key] = eng
+    return eng
 
 
-def do_ocr(video: Path, od: Path, cfg, lang, interval, crop, start, end, min_score, band_auto=False):
+def do_ocr(video: Path, od: Path, cfg, lang, interval, crop, start, end, min_score,
+           band_auto=False, band=None):
     import cv2
-    band = None
-    if band_auto:
+    box = band
+    if box is None and band_auto:
         got = extras.detect_band(sys.modules[__name__], video, od, samples=6)
         log("[ocr] band detect:", got)
         if got.get("ok"):
-            band = tuple(got["band"])
-    frames = sample_band(video, od, cfg, interval, crop, start, end, band=band)
+            box = tuple(got["band"])
+    log("[ocr] band %s" % (("%.3f,%.3f" % box) if box else ("crop=%.2f（下 %.0f%%）" % (crop, crop * 100))))
+    frames = sample_band(video, od, cfg, interval, crop, start, end, band=box)
     if not frames:
         return {"status": "failed", "reason": "no-frames"}
     base = start or 0.0
     times = [base + (i + 1) * interval for i in range(len(frames))]
 
     if lang == "auto":
-        import numpy as np
-        probe_idx = [0, len(frames) // 3, 2 * len(frames) // 3, len(frames) - 1]
-        scores = {}
-        for name in ("zh", "ja"):
-            eng = make_engine(name, cfg)
-            got = []
-            for i in probe_idx:
-                img = cv2.imread(str(frames[i]))
-                if img is None:
-                    continue
-                txt, sc = eng(img)
-                if norm(txt):
-                    got.append(sc)
-            scores[name] = float(np.mean(got)) if got else 0.0
-            log("[ocr] auto probe %s score=%.2f" % (name, scores[name]))
-        lang = "ja" if scores.get("ja", 0) > scores.get("zh", 0) + 0.05 else "zh"
-        log("[ocr] auto picked %s" % lang)
+        ckey = str(video)
+        if ckey in _OCR_LANG_CACHE:
+            lang = _OCR_LANG_CACHE[ckey]
+            log("[ocr] auto cached %s" % lang)
+        else:
+            # 抽样点从 4 个扩到 8 个：字幕只覆盖半片时，4 个点经常全落在空白帧上，
+            # 两个引擎都拿到 0 分，于是无信息地默认成 zh。
+            # 判定只比置信度：日文 CRNN 认英文字幕时"认出"的帧数反而更多。
+            import numpy as np
+            n = len(frames)
+            probe_idx = sorted({max(0, min(n - 1, round(i * (n - 1) / 7.0))) for i in range(8)}) if n > 8 else list(range(n))
+            hits, scores = {}, {}
+            for name in ("zh", "ja"):
+                eng = make_engine(name, cfg)
+                got = []
+                for i in probe_idx:
+                    img = cv2.imread(str(frames[i]))
+                    if img is None:
+                        continue
+                    txt, sc = eng(img)
+                    if norm(txt):
+                        got.append(sc)
+                hits[name] = len(got)
+                scores[name] = float(np.mean(got)) if got else 0.0
+                log("[ocr] auto probe %s frames=%d/%d score=%.2f" % (name, hits[name], len(probe_idx), scores[name]))
+            if max(hits.values()) == 0:
+                lang = "zh"
+                log("[ocr] auto picked zh (probe frames had no text, default)")
+            elif scores["ja"] > scores["zh"] + 0.05:
+                # 只比置信度，不比认出字的帧数：日文 CRNN 去认英文字幕也能"认出"一堆
+                # 乱码（02a8r!ち。），帧数反而更多，分数才是诚实的那个信号。
+                lang = "ja"
+                log("[ocr] auto picked ja (score ja=%.2f zh=%.2f, frames ja=%d zh=%d)"
+                    % (scores["ja"], scores["zh"], hits["ja"], hits["zh"]))
+            else:
+                lang = "zh"
+                log("[ocr] auto picked zh (score ja=%.2f zh=%.2f, frames ja=%d zh=%d)"
+                    % (scores["ja"], scores["zh"], hits["ja"], hits["zh"]))
+            _OCR_LANG_CACHE[ckey] = lang
 
     eng = make_engine(lang, cfg)
     items = []
@@ -696,7 +1097,10 @@ def do_ocr(video: Path, od: Path, cfg, lang, interval, crop, start, end, min_sco
         if img is None:
             continue
         txt, sc = eng(img)
-        if sc >= min_score and norm(txt):
+        # 水印（@GasprArt 这种）会和台词粘在同一个文本框里。补洞路径洗过，
+        # 整片 OCR 路径以前没洗，于是成品里带着作者签名。
+        txt = strip_watermark(txt)
+        if sc >= min_score and norm(txt) and not looks_like_ocr_junk(txt):
             items.append((times[i], txt.strip(), sc))
         if (i + 1) % 10 == 0 or i + 1 == len(frames):
             progress("ocr", i + 1, len(frames), {"lang": lang, "cues": len(items)})
@@ -823,17 +1227,28 @@ def maybe_retry_without_vad(video: Path, od: Path, cfg, args, r):
         return r
     if r.get("status") != "applied":
         return r
+    if r.get("mode") == "vad":
+        # 已经按 VAD 切过块了，覆盖率的分母也是"语音秒数"。
+        # 这时再关 VAD 重跑一遍没有意义：漏掉的部分 VAD 本来就没当它是语音。
+        return r
     cover = float(r.get("coverage") or 0)
     dur = float(r.get("audioSeconds") or 0)
     limit = float(cfg.get("asrMinCoverage") or 0.3)
     if cover >= limit or dur < 60:
         return r
-    # 素材本身就没多少语音（录屏、纯音乐、大段静音）：关 VAD 也不会变出对白
+    # 素材本身就没多少语音（录屏、纯音乐、大段静音）：关 VAD 也不会变出对白。
+    # 注意 speech_activity 是能量判据，录屏里的音乐/噪声会让它虚高
+    # （实测 11 分钟英文录屏 activity=0.60，实际只有最后 100 秒有人说话），
+    # 所以再叠一条时长上限：超过 10 分钟的片子不做这种重转，
+    # 关 VAD 解 657 秒要 20 分钟以上，收益是 0。
     activity = float(r.get("speechRatio") or 0)
     if activity < 0.25:
         log("[asr] speech activity %.0f%%, treated as sparse audio, skip no-VAD retry"
             % (activity * 100))
         return {**r, "note": "sparse-audio:skip-retry"}
+    if dur > 600:
+        log("[asr] %.0f s too long for a no-VAD retry (limit 600 s), keeping the VAD pass" % dur)
+        return {**r, "note": "long-audio:skip-retry"}
     log("[asr] coverage %.0f%% < %.0f%%, retrying without VAD" % (cover * 100, limit * 100))
     srt_path_now = Path(r["srt"])
     backup = None
@@ -917,12 +1332,104 @@ def probe_hard_sub(video: Path, od: Path, cfg, lang, crop, samples=8):
     return {"frames": total, "hits": hits, "ratio": round(ratio, 3), "samples": seen, "lang": engine_lang}
 
 
+def looks_like_ocr_junk(text):
+    """OCR 引擎猜错语言时的产物：几个字母夹在数字和假名里（02a8r!ち。、oy2a8トと），
+    或者整条都是数字（1212131314141515）。这类条目条数多、看着像字幕，其实是噪声。"""
+    t = norm(text)
+    if not t:
+        return True
+    n = len(t)
+    letters = sum(1 for c in t if c.isascii() and c.isalpha())
+    digits = sum(1 for c in t if c.isdigit())
+    cjk = len(_KANA_CJK_RE.findall(t))
+    if digits / n > 0.8:
+        return True
+    if 1 <= letters <= 3 and digits >= 1 and cjk >= 1:
+        return True
+    return False
+
+
 def strip_watermark(text):
     """去掉作者水印：@xxx、GasprArt 这类签名会和字幕粘在同一个文本框里（甚至没有空格）。"""
     t = re.sub(r"@\w+", " ", text or "")
     t = re.sub(r"(?i)gaspr\s*art", " ", t)
     t = re.sub(r"(?i)aspr\s*art", " ", t)
     return re.sub(r"\s+", " ", t).strip(" .,:;-")
+
+
+_LATIN_RE = re.compile(r"[A-Za-z]")
+_KANA_CJK_RE = re.compile(r"[\u3040-\u30ff\u4e00-\u9fff]")
+
+
+def _script_profile(text):
+    """返回 (拉丁字母占比, 假名汉字占比)，分母是去空白后的字符数。"""
+    n = norm(text)
+    if not n:
+        return 0.0, 0.0
+    return len(_LATIN_RE.findall(n)) / len(n), len(_KANA_CJK_RE.findall(n)) / len(n)
+
+
+def mark_cross_script_dup(cues, srt_now: Path, ocr_texts, policy="drop", min_overlap=0.6, gap_tol=0.35):
+    """硬字幕补洞补进来的是英文，紧挨着的 ASR 条目是同一句的日语，翻译后中文说两遍。
+
+    只处理「补洞条目 × 相邻的 ASR 条目」这一种组合，判定三件同时成立才动：
+    时间上重叠 ≥ min_overlap **或** 首尾相接（间隔 ≤ gap_tol 秒）、补洞那条是纯拉丁、
+    ASR 那条有假名或汉字。硬字幕常常整条压在语音前面，时间上完全不重叠，
+    所以只看重叠率会漏掉最常见的那一种。
+
+    ASR 条目永远不动——它是语音原文，删错就没法还原。
+    policy=drop 时把命中的拉丁条目从主 srt 里去掉，去掉的内容一律写进
+    <stem>.dup.srt，随时能捞回；policy=mark/off 只留底不动主 srt。
+    """
+    report = {"dupPolicy": policy or "off", "dupCandidates": 0, "dupRemoved": 0, "dupSrt": None}
+    if not cues or (policy or "off") == "off" or not ocr_texts:
+        return list(cues), report
+    prof = [_script_profile(t) for _s, _e, t in cues]
+    doomed = set()
+    dups = []
+    for i in range(len(cues) - 1):
+        a, b = cues[i], cues[i + 1]
+        a_ocr, b_ocr = norm(a[2]) in ocr_texts, norm(b[2]) in ocr_texts
+        latin = ocr_idx = other_idx = None
+        if a_ocr and not b_ocr:
+            ocr_idx, other_idx = i, i + 1
+        elif b_ocr and not a_ocr:
+            ocr_idx, other_idx = i + 1, i
+        if ocr_idx is None:
+            continue
+        lat_o, cjk_o = prof[ocr_idx]
+        lat_x, cjk_x = prof[other_idx]
+        if lat_o < 0.8 or cjk_x < 0.3:
+            continue
+        # 画面上的说明文字不是台词，别当重复吃掉：全大写、字母数够多的那种
+        # （TEN MINUTES LATER、PART 2 …）。样式化成全大写的真字幕会漏检，那也认了，
+        # 漏检只是留着重复，误删是丢内容。
+        letters = [c for c in cues[ocr_idx][2] if c.isalpha()]
+        if len(letters) >= 6 and all(c.isupper() for c in letters):
+            continue
+        x, y = cues[ocr_idx], cues[other_idx]
+        ov = min(x[1], y[1]) - max(x[0], y[0])
+        span = min(x[1] - x[0], y[1] - y[0])
+        if span <= 0:
+            continue
+        gap = max(x[0], y[0]) - min(x[1], y[1])
+        if ov / span < min_overlap and gap > gap_tol:
+            continue
+        report["dupCandidates"] += 1
+        if ocr_idx not in doomed:
+            doomed.add(ocr_idx)
+            dups.append(x)
+    if dups:
+        dup_path = srt_now.parent / (srt_now.stem + ".dup.srt")
+        write_srt(sorted(dups), dup_path)
+        report["dupSrt"] = str(dup_path)
+        for (s, e, t) in dups:
+            log("[dup] %s %.1f-%.1f" % ("drop" if policy == "drop" else "mark", s, e))
+        log("[dup] %d candidate(s), policy=%s" % (len(dups), policy))
+    if policy == "drop":
+        report["dupRemoved"] = len(doomed)
+        return [c for i, c in enumerate(cues) if i not in doomed], report
+    return list(cues), report
 
 
 def fill_gaps_with_ocr(video: Path, od: Path, cfg, args, asr_result, min_gap=2.0, max_gaps=8):
@@ -945,11 +1452,13 @@ def fill_gaps_with_ocr(video: Path, od: Path, cfg, args, asr_result, min_gap=2.0
         return None
     tmp_od = od / "_gapocr"
     tmp_od.mkdir(parents=True, exist_ok=True)
+    band_cfg = parse_band(getattr(args, "band", None))
     added = []
     for (a, b) in gaps:
         try:
             rr = do_ocr(video, tmp_od, cfg, args.lang_ocr, max(0.5, float(args.interval)),
-                        args.crop, a, b, args.min_score)
+                        args.crop, a, b, args.min_score,
+                        band_auto=bool(getattr(args, "band_auto", False)), band=band_cfg)
         except Exception as exc:
             log("[fill] ocr %.1f-%.1f failed: %s" % (a, b, exc))
             continue
@@ -959,22 +1468,47 @@ def fill_gaps_with_ocr(video: Path, od: Path, cfg, args, asr_result, min_gap=2.0
             if a - 0.6 <= cs <= b + 0.6:
                 cleaned = strip_watermark(ct)
                 # 洗完只剩水印的丢掉；不足 1.2 秒的多半是同一句的碎片，别和 ASR 条目重复
-                if len(norm(cleaned)) < 6 or (ce - cs) < 1.2:
+                if len(norm(cleaned)) < 6 or (ce - cs) < 1.2 or looks_like_ocr_junk(cleaned):
                     continue
                 added.append((cs, ce, cleaned))
     if not added:
         log("[fill] no text found in the gaps")
         return None
     merged = sorted(list(cues) + added, key=lambda x: x[0])
+    ocr_texts = {norm(t) for _s, _e, t in added}
+    merged, dup = mark_cross_script_dup(merged, srt_now, ocr_texts,
+                                        policy=cfg.get("dupPolicy") or "drop")
     srt = write_srt(merged, srt_now)
     log("[fill] added %d cue(s) from hard subtitles" % len(added))
     return {**asr_result, "srt": str(srt), "cues": len(merged), "filled": len(added),
-            "note": "auto:asr+hard-sub-fill"}
+            "note": "auto:asr+hard-sub-fill", **dup}
+
+
+def parse_band(value):
+    """把 "0.716,0.934" 解析成合法区间；越界会夹到 (0,1)，太窄或非法返回 None。
+
+    band 是从配置/命令行来的字符串，直接喂给 ffmpeg 的 crop 会崩，
+    所以统一在这里收口，do_text 和补洞共用。
+    """
+    if not value:
+        return None
+    try:
+        parts = [float(x) for x in str(value).split(",")]
+    except ValueError:
+        return None
+    if len(parts) != 2:
+        return None
+    y0, y1 = sorted((max(0.0, min(1.0, parts[0])), max(0.0, min(1.0, parts[1]))))
+    return (y0, y1) if y1 - y0 >= 0.02 else None
 
 
 def do_text(video: Path, od: Path, cfg, args):
     src = args.source
     tried = []
+
+    # 字幕带的三个来源，优先级：命令行/面板的 --band → 自动测 → crop 兜底
+    band_cfg = parse_band(getattr(args, "band", None))
+    band_auto = bool(getattr(args, "band_auto", False))
 
     fallback = None
 
@@ -1009,7 +1543,7 @@ def do_text(video: Path, od: Path, cfg, args):
     ratio = float((hardness or {}).get("ratio") or 0)
     if src == "auto" and ratio >= float(cfg.get("hardSubRatio") or 0.6):
         r = do_ocr(video, od, cfg, args.lang_ocr, args.interval, args.crop,
-                   args.start, args.end, args.min_score)
+                   args.start, args.end, args.min_score, band_auto=band_auto, band=band_cfg)
         r = {**r, "note": "auto:hard-sub(%.0f%%)" % (ratio * 100), "hardSub": hardness}
         done = keep("ocr", r)
         if done:
@@ -1038,12 +1572,13 @@ def do_text(video: Path, od: Path, cfg, args):
                     fallback = {**r, "note": "sparse-speech:" + why}
 
     if src in ("auto", "ocr"):
-        # 已有语音结果、画面探测又是 0 命中：再全片 OCR 一遍纯属白跑
-        skip_ocr = (src == "auto" and fallback is not None
-                    and (hardness is None or float(hardness.get("ratio") or 0) == 0))
+        # 已有语音结果、画面探测又确实是 0 命中：再全片 OCR 一遍纯属白跑。
+        # 注意 hardness is None 表示"探测没做/失败"，不是"0 命中"——那种情况正该 OCR 兜底
+        skip_ocr = (src == "auto" and fallback is not None and hardness is not None
+                    and float(hardness.get("ratio") or 0) == 0)
         if not skip_ocr:
             r = do_ocr(video, od, cfg, args.lang_ocr, args.interval, args.crop,
-                       args.start, args.end, args.min_score)
+                       args.start, args.end, args.min_score, band_auto=band_auto, band=band_cfg)
             done = keep("ocr", r)
             if done:
                 # 已有语音结果时，OCR 只有覆盖率更高才顶替它，别用几行水印换掉整段对白
@@ -1160,7 +1695,10 @@ def do_estimate(video: Path, cfg):
     cues = cues or max(1, int(dur * 0.072))
     per_cue_src, per_cue_tgt = 18, 16
     tokens = cues * (per_cue_src + per_cue_tgt)
-    batch = int(cfg.get("translateBatch") or 60)
+    # 分批按"输出 token 预算"算，和 translator 保持一致；以前按 60 条一批，
+    # 面板会显示成 4 批，实际早就是 1 批了
+    budget = int(cfg.get("translateBudgetTokens") or 6000)
+    batch = max(1, min(400, int(budget / max(1, per_cue_tgt))))
     batches = max(1, -(-cues // batch))
     price_in = float(cfg.get("priceInput") or 0.0)
     price_out = float(cfg.get("priceOutput") or 0.0)
@@ -1222,6 +1760,14 @@ def main(argv=None):
                     help="硬字幕命中比例达到多少就整片走 OCR（默认 0.6）")
     ap.add_argument("--no-hard-sub", action="store_true", help="不做硬字幕探测")
     ap.add_argument("--no-hard-sub-fill", action="store_true", help="不用硬字幕补语音识别的空档")
+    ap.add_argument("--dup-policy", default=None, choices=["drop", "mark", "off"],
+                    help="补洞后跨语言重复表达：drop 去掉拉丁那条并留 dup.srt / mark 只留底 / off 不动")
+    ap.add_argument("--no-resplit", action="store_true",
+                    help="不对超长 ASR 段做就地重转（默认会重转，救回被压成一句的上百秒）")
+    ap.add_argument("--asr-mode", default=None, choices=["vad", "chunk", "full"],
+                    help="转写方式：vad 按语音区间切块（默认，防 whisper 整窗跳过）/ chunk 固定时长 / full 整段")
+    ap.add_argument("--no-word-ts", action="store_true",
+                    help="不取词级时间戳（快约 8%，但切行会退回按字数比例硬切）")
     ap.add_argument("--no-auto-model", action="store_true", help="不按语言自动切模型")
     ap.add_argument("--no-drop-non-speech", action="store_true", help="不过滤纯拟声/无语音条目")
     ap.add_argument("--no-speech-threshold", type=float, default=None,
@@ -1263,6 +1809,14 @@ def main(argv=None):
         cfg["hardSubDetect"] = False
     if a.no_hard_sub_fill:
         cfg["hardSubFill"] = False
+    if a.dup_policy:
+        cfg["dupPolicy"] = a.dup_policy
+    if a.no_resplit:
+        cfg["resplitLong"] = False
+    if a.asr_mode:
+        cfg["asrMode"] = a.asr_mode
+    if a.no_word_ts:
+        cfg["wordTimestamps"] = False
     if a.no_auto_model:
         cfg["autoModel"] = False
     if a.no_drop_non_speech:
@@ -1273,6 +1827,8 @@ def main(argv=None):
         cfg["separate"] = True
     cfg.setdefault("ocrJpModel", str(Path.home() / ".dsh" / "subs-models" / "japan_rec_crnn.onnx"))
     cfg.setdefault("ocrJpDict", str(Path.home() / ".dsh" / "subs-models" / "japan_dict.txt"))
+    _LAST_CFG.clear()
+    _LAST_CFG.update(cfg)
     if a.lang_ocr == "auto" and a.lang not in ("auto", None):
         a.lang_ocr = a.lang
     if a.lang_asr == "auto" and a.lang not in ("auto", None):
