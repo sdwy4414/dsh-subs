@@ -1884,6 +1884,9 @@ def main(argv=None):
     ap.add_argument("--model-root", default=None)
     ap.add_argument("--device", default=None, help="语音模型跑在哪：auto（默认，有 CUDA 就用 GPU）/ cpu / cuda")
     ap.add_argument("--compute-type", default=None, help="auto / int8 / float16 / int8_float16")
+    ap.add_argument("--hard-font-ratio", type=float, default=None, help="硬字幕字号相对画面高度的比例，默认 0.030")
+    ap.add_argument("--hard-lines", type=int, default=None, help="硬字幕最多占几行，默认 2")
+    ap.add_argument("--hard-bilingual", action="store_true", help="硬字幕把原文和译文都烧进去（默认只烧译文）")
     ap.add_argument("--out-dir", default=None, help="输出根目录，写在视频旁边失败时退到这里")
     ap.add_argument("--chunk", type=float, default=0.0, help="ASR 分块秒数，0 表示不分块；分块之间响应 PAUSE 文件")
     ap.add_argument("--ffmpeg-path", default=None)
@@ -1906,6 +1909,12 @@ def main(argv=None):
         cfg["asrDevice"] = a.device
     if a.compute_type:
         cfg["computeType"] = a.compute_type
+    if a.hard_font_ratio is not None:
+        cfg["hardFontRatio"] = a.hard_font_ratio
+    if a.hard_lines is not None:
+        cfg["hardMaxLines"] = a.hard_lines
+    if a.hard_bilingual:
+        cfg["hardBilingual"] = True
     if a.cookies_browser:
         cfg["cookiesBrowser"] = a.cookies_browser
     cfg["vad"] = not a.no_vad
@@ -1969,7 +1978,7 @@ def main(argv=None):
                                    Path(a.out) if a.out else Path(a.video).with_name("merged.srt")))
         elif a.cmd == "mux":
             emit(**extras.do_mux(sys.modules[__name__], Path(a.video), Path(a.sub), Path(a.out),
-                                 bool(a.hard), a.sub_lang or "chi", a.font_dir))
+                                 bool(a.hard), a.sub_lang or "chi", a.font_dir, None, cfg))
         elif a.cmd == "fetch":
             emit(**extras.do_fetch(a.video, Path(a.out or (Path.cwd() / "downloads")),
                                         a.sub_lang or "zh-Hans,zh-CN,ai-zh,zh,en", cfg,
