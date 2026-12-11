@@ -90,6 +90,13 @@ segment boundaries. Both changes came out of the same 30-minute commentary video
 - OpenCV reads frames through `np.fromfile` + `imdecode`. `cv2.imread` cannot open a non-ASCII path on
   Windows: every Chinese-titled video logged `imread_('…'): can't open/read file` and the hard-subtitle
   probe came back `0/0`, silently degrading the whole run to ASR-only.
+- A session reply that is prose instead of the `序号<TAB>译文` table no longer fails the batch. After a few
+  hundred translated cues the session model starts answering the task ("Deliver 601-650, consistent with
+  previous", "Let me translate each cue…"), which used to split the block in half and eventually fail at
+  20 cues. That block is now re-sent once through the direct call — no chat history, assistant prefill,
+  hard format contract — and only a second malformed reply escalates to splitting.
+- The output contract is the last line of every batch prompt (`只输出 N 行，第一行必须是 651，最后一行是 675`),
+  where it reads as the thing to do next rather than as background.
 - `scripts/regress.py`: 66 assertions in 0.4 s over timestamps, band parsing, VAD block maths, repeats,
   interjections and `keep_segment`.
 - `scripts/audit.py`: measures missed speech against Silero VAD and classifies every gap by
