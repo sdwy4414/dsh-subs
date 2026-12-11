@@ -19,9 +19,20 @@ segment boundaries. Both changes came out of the same 30-minute commentary video
 - Every model call is recorded on the job: `{at, provider, model, ms, inChars, outChars, usage, error}`,
   last 20 kept, three shown on the card next to a permanent "翻译模型" line. Panel and tool runs are
   finally distinguishable.
-- Translation can run in a visible session (`translateInSession`): a real session
+- Translation runs in a visible session by default (`translateInSession`): a real session
   `字幕翻译 · <title>` is created from the `dsh-subs-translate` preset, driven through `followup`, and
-  its events collected until the batch is answered. Off by default.
+  its events collected until the batch is answered. The direct path is still there and is what the
+  plugin falls back to when the session service is unavailable.
+- That session now lands in a registered workspace. `sessionController.create` was called without
+  `workspaceId`, so the session took the host's default cwd — the profile directory, which is not a
+  workspace — and a session outside every workspace never appears in the sidebar. The translation
+  session is now attached to `config.sessionWorkspace` when set, otherwise to the plugin's output
+  directory, registered as the 「字幕翻译」 workspace, and it is kept after the run (`sessionArchive`
+  opts into archiving it). The task card shows the session id and its workspace so a session that
+  still goes missing is identifiable in one look.
+- The session path records the model it actually used: `llmCalls` read the session's agent selection
+  instead of echoing `config.translateModel`, and single-cue retry blocks go through the session too
+  instead of quietly falling back to a direct call.
 - Cue boundaries follow words, not whisper's segments: `word_timestamps` plus `group_words` break at
   `。！？.!?…`, prefer `、，,;；：` when the character budget is hit, and never split a Latin word.
   The 977 episode went from 37 cues to 29, with cut points on sentence ends.
