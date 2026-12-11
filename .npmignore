@@ -1,0 +1,9 @@
+# npm keeps the `files` list of package.json, so this only has to carve out what
+# lives inside those directories: byte-compiled caches and local run artifacts.
+**/__pycache__/
+*.pyc
+dist/
+downloads/
+subs-output/
+test/
+.pnpm-store/
