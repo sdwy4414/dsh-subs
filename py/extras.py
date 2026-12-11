@@ -180,29 +180,116 @@ def do_merge(paths, out: Path):
 
 
 # ---------------- 压片 ----------------
-def hard_style_for(subs, video: Path):
-    """按视频高度算字幕样式：竖屏 1080x2400 和横屏 1920x1080 不能用同一个字号。"""
+def _weighted_len(text):
+    """按"占多少个字宽"量一行字：汉字/假名算 1，拉丁字母数字算 0.55。"""
+    cjk = 0
+    other = 0
+    for ch in text:
+        if "\u3040" <= ch <= "\u30ff" or "\u4e00" <= ch <= "\u9fff" or "\uff00" <= ch <= "\uffef" \
+                or ch in "，。、！？；：…—（）《》「」":
+            cjk += 1
+        elif ch.strip():
+            other += 1
+    return cjk + 0.55 * other
+
+
+def plan_hard_style(subs, video: Path, cues, cfg=None):
+    """烧字幕的字号与边距：跟着画面高度走，再用最长的那些台词压一遍。
+
+    为什么不是固定比例：1080p 用 height*0.041 = 44 在 libass 里还要按播放分辨率
+    再缩一次，实测烧出来接近 90 px，压在画面上只剩一条缝。这里改成自己写 ASS，
+    PlayRes 直接对齐画面尺寸，字号就是像素，再用 95 分位行长算一个"最多两行、
+    左右各留 6% 边"的上限。
+    """
+    cfg = cfg or {}
     info = subs.probe(video)
-    height = int(info.get("height") or 0) or 1080
-    # 1080p 约 44，4K 约 88，竖屏 2400 约 98
-    size = max(18, int(round(height * 0.041)))
-    margin = max(24, int(round(height * 0.055)))
-    return "FontName=Microsoft YaHei,FontSize=%d,Outline=2,Shadow=0,MarginV=%d" % (size, margin)
+    width = int(info.get("width") or 1920) or 1920
+    height = int(info.get("height") or 1080) or 1080
+    ratio = float(cfg.get("hardFontRatio") or 0.030)
+    max_lines = max(1, int(cfg.get("hardMaxLines") or 2))
+    usable = width * 0.88
+    lines = []
+    for _s, _e, text in cues:
+        for line in str(text).split("\n"):
+            if line.strip():
+                lines.append(_weighted_len(line))
+    lines.sort()
+    cap = height * ratio
+    if lines:
+        p95 = lines[min(len(lines) - 1, int(len(lines) * 0.95))]
+        fit = usable * max_lines / max(1.0, p95)
+        size = min(cap, fit)
+    else:
+        size = cap
+    size = int(round(max(14.0, min(size, height * 0.045))))
+    margin_v = int(round(height * 0.045))
+    margin_lr = int(round(width * 0.06))
+    outline = max(1, int(round(size * 0.055)))
+    return {
+        "width": width, "height": height, "size": size,
+        "marginV": margin_v, "marginLR": margin_lr, "outline": outline,
+        "ratio": ratio, "maxLines": max_lines,
+    }
 
 
-def do_mux(subs, video: Path, srt: Path, out: Path, hard: bool, lang="chi", font_dir=None, style=None):
+def build_hard_ass(cues, plan, bilingual=False, font="Microsoft YaHei"):
+    def ts(t):
+        cs = int(round((t - int(t)) * 100))
+        return "%d:%02d:%02d.%02d" % (int(t // 3600), int(t % 3600 // 60), int(t % 60), cs)
+
+    head = (
+        "[Script Info]\nScriptType: v4.00+\n"
+        "PlayResX: %d\nPlayResY: %d\nWrapStyle: 0\nScaledBorderAndShadow: yes\n\n"
+        "[V4+ Styles]\n"
+        "Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, "
+        "Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, "
+        "Alignment, MarginL, MarginR, MarginV, Encoding\n"
+        "Style: Default,%s,%d,&H00FFFFFF,&H000000FF,&H00000000,&H96000000,0,0,0,0,100,100,0,0,1,%d,0,2,%d,%d,%d,1\n\n"
+        "[Events]\nFormat: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text\n"
+    ) % (plan["width"], plan["height"], font, plan["size"], plan["outline"],
+         plan["marginLR"], plan["marginLR"], plan["marginV"])
+    rows = []
+    for s, e, text in cues:
+        parts = [p.strip() for p in str(text).split("\n") if p.strip()]
+        if not parts:
+            continue
+        # 双语字幕默认只烧译文：两行叠起来会占掉画面五分之一
+        body = parts if bilingual else [parts[-1]]
+        rows.append("Dialogue: 0,%s,%s,Default,,0,0,0,,%s" % (ts(s), ts(e), "\\N".join(body)))
+    return head + "\n".join(rows) + "\n"
+
+
+def hard_style_for(subs, video: Path, cues=None, cfg=None):
+    plan = plan_hard_style(subs, video, cues or [], cfg)
+    return "FontName=Microsoft YaHei,FontSize=%(size)d,Outline=%(outline)d,Shadow=0,MarginV=%(marginV)d" % plan
+
+
+def do_mux(subs, video: Path, srt: Path, out: Path, hard: bool, lang="chi", font_dir=None, style=None, cfg=None):
     """soft：把字幕作为软轨塞进 mp4；hard：烧进画面（画质有损）。"""
+    cfg = cfg or {}
     out.parent.mkdir(parents=True, exist_ok=True)
     if hard:
-        srt_arg = str(srt).replace("\\", "/").replace(":", "\\:")
-        vf = "subtitles='%s'" % srt_arg
+        cues = _parse_srt(srt)
+        plan = plan_hard_style(subs, video, cues, cfg)
+        ass_path = out.with_name(out.stem + ".burn.ass")
+        ass_path.write_text(build_hard_ass(cues, plan, bilingual=bool(cfg.get("hardBilingual")), ), encoding="utf-8")
+        ass_arg = str(ass_path).replace("\\", "/").replace(":", "\\:")
+        vf = "ass='%s'" % ass_arg
         if font_dir:
             vf += ":fontsdir='%s'" % str(font_dir).replace("\\", "/").replace(":", "\\:")
-        # 字号跟画面高度走；force_style 里的逗号要转义，否则会被当成滤镜分隔符
-        vf += ":force_style='%s'" % (style or hard_style_for(subs, video)).replace(",", "\\,")
         cmd = [subs.ffmpeg_exe({}), "-hide_banner", "-loglevel", "error", "-y", "-i", str(video),
                "-vf", vf, "-c:v", "libx264", "-crf", "20", "-preset", "veryfast",
                "-c:a", "copy", "-movflags", "+faststart", str(out)]
+        try:
+            subs.run(cmd)
+        finally:
+            try:
+                ass_path.unlink()
+            except Exception:
+                pass
+        return {"status": "applied", "out": str(out), "hard": True,
+                "bytes": out.stat().st_size if out.exists() else 0,
+                "fontSize": plan["size"], "maxLines": plan["maxLines"]}
     else:
         # 只取源的视频+音频，再加新字幕这一条。
         # 原来的 `-map 0 -map 1` 会把源文件自带的字幕轨一起带上，`-c:s mov_text`
