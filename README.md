@@ -7,7 +7,7 @@ Everything heavy runs on your machine: ffmpeg for demuxing, faster-whisper for s
 Only **text** (or one subtitle-strip image) ever reaches the model, which is what makes a 50-minute video cost about
 7k tokens instead of 50k.
 
-[中文说明见下](#中文说明)
+[中文说明](README.zh.md) · [Changelog](CHANGELOG.md) · [Tools and limits](docs/TOOLS.md)
 
 ## Why
 
@@ -154,18 +154,4 @@ MIT.
 
 ## 中文说明
 
-把本地视频（或 B 站链接）变成字幕、翻译成双语 SRT、再压回视频。ffmpeg、faster-whisper、rapidocr 全在本机跑，
-进模型的只有文字——一条 50 分钟的片子约 7k token，而不是 50k。
-
-**六个工具**：`video_probe` 看片子有什么 → `video_text` 取字（内嵌字幕 / 语音 / 画面 OCR / 字幕条拼图）→
-`subtitle_job` 分批翻译（进度存盘，换对话续跑）→ `subtitle_verify` 校验 → `subtitle_export` 转格式/平移/合并/压回视频 →
-`video_fetch` 下载。
-
-**装法**：先把 Python 依赖装齐（见上面命令），再用插件管理装本目录，然后在配置里写 `pythonPath`。
-侧栏「视频字幕」面板可以选来源、看进度、看日志、跑体检、设成品输出文件夹。
-
-**B 站**：面板打开「允许联网下载」→ 贴链接 → 下载 → 有 CC 字幕直接用，没有就本地转写 → 翻译 → 压成软字幕。
-720p 免登录；1080p 和番剧要 cookie（推荐面板里选浏览器直读，先把浏览器完全退出）。
-
-**注意**：竖排/艺术字 OCR 会读错，改用「字幕拼图」；同一字幕带混两种语言会被拼成一句，收窄 `crop` 或分两次跑；
-歌曲类素材必须关掉 VAD（`vad: false`），否则一句都识别不出来。
+中文的安装步骤、第一次使用、模型下载与目录选择、算力设置、面板说明和常见问题都在 [README.zh.md](README.zh.md)。

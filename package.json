@@ -1,6 +1,6 @@
 {
   "name": "dsh-subs",
-  "version": "0.1.8",
+  "version": "0.1.9",
   "description": "Video subtitles for DSH: read embedded subtitle tracks, transcribe the audio, OCR burned-in text, and translate into a bilingual SRT 鈥?all local, only text reaches the model.",
   "type": "module",
   "main": "lib/index.js",
@@ -22,6 +22,7 @@
     "icon.svg",
     "cordis.patch.yml",
     "README.md",
+    "README.zh.md",
     "LICENSE",
     "SECURITY.md"
   ],

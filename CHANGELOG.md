@@ -1,5 +1,24 @@
 # Changelog
 
+## 0.1.9
+
+Marketplace copy and a real usage tutorial. The store card and the detail page were carrying one sentence
+each, and the only document behind them was a bare tool list — nothing told a new user where the panel is,
+what to click first, or how to install a model into a directory of their choosing.
+
+- `locale/zh.json` and `locale/en.json` now carry the full description the store shows: what it does, where
+  to find the panel, the three steps of a first run, what has to be installed, and the limits (stylised
+  vertical text, audio and on-screen text disagreeing, no telemetry, what stops when the plugin is off).
+- `docs/DETAIL.md` is the single feature image the detail page expects, and the tool list moved to
+  `docs/TOOLS.md`.
+- `docs/preview.svg`: a 640×300 text-free illustration — video frame with the subtitle band highlighted, the
+  three text sources, and the bilingual result — readable in light and dark themes, no fonts, no scripts.
+- `README.zh.md`: install command, first-run walkthrough, model download with a directory of your choice,
+  compute device behaviour with the exact log line it prints, a panel reference table, and the FAQ entries
+  this week actually produced (`text exceeded 1800s`, prose replies from the session model, 480p downloads,
+  model downloads stalling, resuming after an interruption). `README.md` links to it instead of repeating a
+  short Chinese section, and points at `docs/TOOLS.md`.
+
 ## 0.1.8
 
 Two things the plugin was leaving on the table: a machine with a usable GPU still decoded on the CPU, and

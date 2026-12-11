@@ -1,0 +1,49 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="640" height="300" viewBox="0 0 640 300">
+  <!-- text-free illustration: a video frame, the three text sources, and the bilingual result -->
+  <rect width="640" height="300" rx="20" fill="#f3f5f9"/>
+
+  <!-- video frame -->
+  <rect x="40" y="52" width="240" height="150" rx="14" fill="#ffffff" stroke="#b7c3d2" stroke-width="2"/>
+  <rect x="64" y="80" width="120" height="8" rx="4" fill="#d6dde7"/>
+  <rect x="64" y="98" width="72" height="8" rx="4" fill="#e0e5ed"/>
+  <circle cx="236" cy="86" r="9" fill="#e7edf5"/>
+  <path d="M233 81l7 5-7 5z" fill="#63758c"/>
+  <!-- subtitle band being read -->
+  <rect x="64" y="150" width="192" height="10" rx="5" fill="#cfe2f5"/>
+  <rect x="96" y="166" width="128" height="10" rx="5" fill="#cfe2f5"/>
+  <rect x="64" y="146" width="192" height="34" rx="8" fill="none" stroke="#247bbf" stroke-width="2" stroke-dasharray="6 5"/>
+
+  <!-- three sources feeding the frame -->
+  <rect x="40" y="220" width="58" height="34" rx="9" fill="#ffffff" stroke="#b7c3d2" stroke-width="2"/>
+  <rect x="52" y="230" width="34" height="5" rx="2.5" fill="#7b8b9f"/>
+  <rect x="52" y="240" width="22" height="5" rx="2.5" fill="#c3ccd8"/>
+
+  <rect x="108" y="220" width="58" height="34" rx="9" fill="#ffffff" stroke="#b7c3d2" stroke-width="2"/>
+  <path d="M118 242v-8m8 14v-16m8 12v-10m8 16v-20m8 12v-8" fill="none" stroke="#7b8b9f" stroke-width="2.5" stroke-linecap="round"/>
+
+  <rect x="176" y="220" width="58" height="34" rx="9" fill="#ffffff" stroke="#b7c3d2" stroke-width="2"/>
+  <rect x="186" y="229" width="8" height="8" rx="2" fill="#7b8b9f"/>
+  <rect x="198" y="229" width="8" height="8" rx="2" fill="#c3ccd8"/>
+  <rect x="210" y="229" width="8" height="8" rx="2" fill="#7b8b9f"/>
+  <rect x="186" y="241" width="8" height="8" rx="2" fill="#c3ccd8"/>
+  <rect x="198" y="241" width="8" height="8" rx="2" fill="#7b8b9f"/>
+  <rect x="210" y="241" width="8" height="8" rx="2" fill="#c3ccd8"/>
+
+  <!-- arrow -->
+  <path d="M292 128h44" fill="none" stroke="#247bbf" stroke-width="3" stroke-linecap="round"/>
+  <path d="M328 120l10 8-10 8" fill="none" stroke="#247bbf" stroke-width="3" stroke-linecap="round" stroke-linejoin="round"/>
+
+  <!-- bilingual result -->
+  <rect x="352" y="52" width="248" height="150" rx="14" fill="#ffffff" stroke="#b7c3d2" stroke-width="2"/>
+  <rect x="372" y="74" width="96" height="8" rx="4" fill="#d6dde7"/>
+  <rect x="372" y="92" width="208" height="9" rx="4.5" fill="#e0e5ed"/>
+  <rect x="372" y="108" width="150" height="9" rx="4.5" fill="#247bbf"/>
+  <rect x="372" y="130" width="208" height="9" rx="4.5" fill="#e0e5ed"/>
+  <rect x="372" y="146" width="132" height="9" rx="4.5" fill="#247bbf"/>
+  <rect x="372" y="168" width="208" height="9" rx="4.5" fill="#e0e5ed"/>
+  <rect x="372" y="184" width="170" height="9" rx="4.5" fill="#247bbf"/>
+
+  <!-- timeline ticks under the result -->
+  <path d="M372 246h208" fill="none" stroke="#c3ccd8" stroke-width="2" stroke-linecap="round"/>
+  <path d="M392 240v12m56-12v12m56-12v12m56-12v12" fill="none" stroke="#c3ccd8" stroke-width="2" stroke-linecap="round"/>
+</svg>
