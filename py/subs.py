@@ -304,6 +304,112 @@ FILLER_PATTERNS = {
 MODEL_BY_LANG = {"ja": "medium", "en": "small", "zh": "small"}
 
 
+_GPUS = {}
+
+
+def cuda_available():
+    """ctranslate2 编译时决定有没有 CUDA。有卡但驱动/cuDNN 不对，也会返回 0。"""
+    if "count" not in _GPUS:
+        try:
+            import ctranslate2
+            _GPUS["count"] = int(ctranslate2.get_cuda_device_count() or 0)
+        except Exception:
+            _GPUS["count"] = 0
+    return _GPUS["count"]
+
+
+def _gpu_compute_cap():
+    """从 nvidia-smi 读计算能力（7.0 以上 ctranslate2 才有 fp16/int8 的核）。"""
+    if "cap" not in _GPUS:
+        cap = 0.0
+        try:
+            out = subprocess.run(["nvidia-smi", "--query-gpu=compute_cap", "--format=csv,noheader"],
+                                 capture_output=True, text=True, timeout=15)
+            for line in (out.stdout or "").splitlines():
+                try:
+                    cap = max(cap, float(line.strip()))
+                except ValueError:
+                    continue
+        except Exception:
+            cap = 0.0
+        _GPUS["cap"] = cap
+    return _GPUS["cap"]
+
+
+def cuda_usable():
+    """CUDA 是否真的能用。
+
+    只看 get_cuda_device_count 会误判：这台机器有 GTX 970、ctranslate2 也报 1 张卡，
+    但缺 cublas64_12.dll，模型一加载就 RuntimeError，整片白跑一次才退回 CPU。
+    这里先把两张必需的 DLL 试加载一遍，再卡一道计算能力门槛。
+    """
+    if _GPUS.get("usable") is not None:
+        return _GPUS["usable"]
+    ok = False
+    why = ""
+    if cuda_available() <= 0:
+        why = "没有可见的 CUDA 设备"
+    else:
+        try:
+            import ctypes
+            missing = []
+            for dll in ("cublas64_12.dll", "cudnn64_9.dll"):
+                try:
+                    ctypes.CDLL(dll)
+                except Exception:
+                    missing.append(dll)
+            if missing:
+                why = "缺 " + ", ".join(missing)
+            else:
+                cap = _gpu_compute_cap()
+                if cap and cap < 7.0:
+                    why = "GPU 计算能力 %.1f 太低（需要 7.0+）" % cap
+                else:
+                    ok = True
+        except Exception as exc:
+            why = str(exc)[:120]
+    _GPUS["usable"] = ok
+    _GPUS["why"] = why
+    return ok
+
+
+def asr_runtime(cfg):
+    """(device, compute_type, cpu_threads)，按设备能力自动选。
+
+    默认 asrDevice=auto：CUDA 真的能用就走 GPU + float16，否则 CPU + int8。
+    高配机器不用手动调；低配机器走的还是原来的 int8 路径，只多一次几十毫秒的探测。
+    显式设成 cuda 时仍然照用户的意愿去试，加载失败会在 load_whisper 里退回 CPU。
+    """
+    want = str(cfg.get("asrDevice") or "auto").lower()
+    usable = cuda_usable()
+    if want not in ("cpu", "cuda"):
+        want = "cuda" if usable else "cpu"
+    elif want == "cuda" and not usable:
+        log("[asr] 配置要求 CUDA，但不可用（%s），退回 CPU" % (_GPUS.get("why") or "未知原因"))
+        want = "cpu"
+    compute = str(cfg.get("computeType") or "auto").lower()
+    if compute in ("", "auto"):
+        compute = "float16" if want == "cuda" else "int8"
+    threads = int(cfg.get("threads") or 0) or max(4, (os.cpu_count() or 8) - 1)
+    return want, compute, threads
+
+
+def load_whisper(path, vroot, cfg):
+    """按设置加载模型；GPU 起不来（缺 cuDNN、显存不够）就地退回 CPU，不让整片白跑。"""
+    device, compute, threads = asr_runtime(cfg)
+    log("[asr] runtime device=%s compute=%s threads=%s cuda=%s(%s)" % (
+        device, compute, threads, cuda_available(), _GPUS.get("why") or "usable"))
+    try:
+        return WhisperModel(path, device=device, compute_type=compute, download_root=str(vroot),
+                            cpu_threads=threads)
+    except Exception as exc:
+        if device != "cuda":
+            raise
+        log("[asr] GPU 加载失败（%s），退回 CPU int8" % str(exc).splitlines()[0][:140])
+        return WhisperModel(path, device="cpu", compute_type="int8", download_root=str(vroot),
+                            cpu_threads=threads)
+
+
 def detect_lang(audio, vroot, cfg):
     """用「最热闹的几段 60 秒」判语言；检测用小模型，避免为了一次探测就加载大模型。
 
@@ -327,8 +433,7 @@ def detect_lang(audio, vroot, cfg):
             scored.append((rms, start))
         scored.sort(reverse=True)
         windows = [audio[s:s + win] for _r, s in scored[:3]]
-    model = WhisperModel("small", device="cpu", compute_type="int8", download_root=str(vroot),
-                         cpu_threads=int(cfg.get("threads") or max(4, (os.cpu_count() or 8) - 1)))
+    model = load_whisper("small", vroot, cfg)
     best = ("auto", 0.0)
     for probe in windows:
         try:
@@ -717,8 +822,7 @@ def do_asr(video: Path, od: Path, cfg, lang, model_name, start=None, end=None, v
         return {"status": "skipped", "reason": "model-missing", "model": picked,
                 "hint": "语音模型 %s 没有下载（small 464 MB，medium 1.46 GB）。"
                         "打开面板的「环境体检」，点对应模型的下载按钮。" % picked}
-    model = WhisperModel(picked, device="cpu", compute_type="int8", download_root=vroot,
-                         cpu_threads=int(cfg.get("threads") or max(4, (os.cpu_count() or 8) - 1)))
+    model = load_whisper(picked, vroot, cfg)
     use_vad = bool(cfg.get("vad", True)) if vad is None else bool(vad)
     # 日语连读多，静音阈值放短些，少把一句话劈成两半
     vad_params = {"min_silence_duration_ms": 200 if want == "ja" else 300, "threshold": 0.5}
@@ -1721,8 +1825,8 @@ def do_estimate(video: Path, cfg):
 def main(argv=None):
     ap = argparse.ArgumentParser(prog="subs")
     ap.add_argument("cmd", choices=["probe", "embedded", "asr", "ocr", "strip", "text", "estimate",
-                                  "band", "convert", "shift", "merge", "mux", "fetch", "live"])
-    ap.add_argument("video")
+                                  "band", "convert", "shift", "merge", "mux", "fetch", "live", "device"])
+    ap.add_argument("video", nargs="?", default=".")
     ap.add_argument("--out", default=None)
     ap.add_argument("--config", default=None, help="JSON 配置文件路径")
     ap.add_argument("--source", default="auto", choices=["auto", "embedded", "asr", "ocr", "strip"])
@@ -1778,6 +1882,8 @@ def main(argv=None):
     ap.add_argument("--proxy", default=None, help="下载走代理时填，形如 http://localhost:PORT")
     ap.add_argument("--deliver", default="srt", help="交付形态：srt|soft|hard|soft+hard")
     ap.add_argument("--model-root", default=None)
+    ap.add_argument("--device", default=None, help="语音模型跑在哪：auto（默认，有 CUDA 就用 GPU）/ cpu / cuda")
+    ap.add_argument("--compute-type", default=None, help="auto / int8 / float16 / int8_float16")
     ap.add_argument("--out-dir", default=None, help="输出根目录，写在视频旁边失败时退到这里")
     ap.add_argument("--chunk", type=float, default=0.0, help="ASR 分块秒数，0 表示不分块；分块之间响应 PAUSE 文件")
     ap.add_argument("--ffmpeg-path", default=None)
@@ -1796,6 +1902,10 @@ def main(argv=None):
         if val:
             cfg[key] = val
     # 布尔项不能靠 `if val:` 判断：False 是有效值，漏掉就会悄悄保持默认
+    if a.device:
+        cfg["asrDevice"] = a.device
+    if a.compute_type:
+        cfg["computeType"] = a.compute_type
     if a.cookies_browser:
         cfg["cookiesBrowser"] = a.cookies_browser
     cfg["vad"] = not a.no_vad
@@ -1835,12 +1945,15 @@ def main(argv=None):
         a.lang_asr = a.lang
 
     video = Path(a.video)
-    if a.cmd != "fetch" and not video.exists():
+    if a.cmd not in ("fetch", "device") and not video.exists():
         emit(ok=False, error="no such file: %s" % video)
         return 2
     od = None
     try:
-        if a.cmd == "probe":
+        if a.cmd == "device":
+            device, compute, threads = asr_runtime(cfg)
+            emit(device=device, compute=compute, threads=threads, cuda=cuda_available())
+        elif a.cmd == "probe":
             emit(probe=probe(video))
         elif a.cmd == "estimate":
             emit(estimate=do_estimate(video, cfg))

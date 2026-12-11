@@ -1,7 +1,7 @@
 {
   "name": "dsh-subs",
-  "version": "0.1.7",
-  "description": "Video subtitles for DSH: read embedded subtitle tracks, transcribe the audio, OCR burned-in text, and translate into a bilingual SRT — all local, only text reaches the model.",
+  "version": "0.1.8",
+  "description": "Video subtitles for DSH: read embedded subtitle tracks, transcribe the audio, OCR burned-in text, and translate into a bilingual SRT 鈥?all local, only text reaches the model.",
   "type": "module",
   "main": "lib/index.js",
   "exports": {

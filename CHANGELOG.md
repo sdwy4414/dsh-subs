@@ -1,5 +1,33 @@
 # Changelog
 
+## 0.1.8
+
+Two things the plugin was leaving on the table: a machine with a usable GPU still decoded on the CPU, and
+the speech models could only be installed into one hard-coded directory.
+
+- `asrDevice` (default `auto`) picks the compute path per machine. `auto` uses CUDA with `float16` when
+  CUDA is genuinely usable, and CPU `int8` otherwise — the same CPU path as before, reached after a
+  ~50 ms probe. `cpu` and `cuda` force either side; a forced GPU that fails to load falls back to CPU
+  inside `load_whisper` with the reason in the log, so a broken driver never costs a whole run.
+- "Usable" is not "visible". `ctranslate2.get_cuda_device_count()` reported 1 on a GTX 970 with no
+  `cublas64_12.dll`, and the first model load died with `Library cublas64_12.dll is not found`. The probe
+  now also tries to load `cublas64_12.dll` and `cudnn64_9.dll` and checks the compute capability
+  (`nvidia-smi --query-gpu=compute_cap`, 7.0+ for fp16/int8 kernels), and logs which check failed:
+  `runtime device=cpu compute=int8 ... cuda=1(缺 cublas64_12.dll)`.
+- `computeType` (default `auto`) exposes the precision directly: `float16`, `int8_float16`, `int8`,
+  `float32`. `--device` / `--compute-type` reach the Python side through `buildArgs`; `cpu_threads`
+  follows `threads` as before.
+- `py/subs.py device` prints the resolved runtime without loading a model, so the capability of a machine
+  is one command away.
+- Models can be installed anywhere. `POST /api/dsh-subs/modelDownload` accepts `root`: the directory is
+  created, write-tested, saved as `modelRoot`, and the download goes there; the panel gained a 模型目录
+  field next to the existing one-click download, plus 「下载缺失的」 that installs every missing model into
+  the chosen directory and 「重新下载」 per model row.
+- `downloadModel` takes its target directory as an argument instead of reading `config.modelRoot`
+  directly, which is what makes the per-request directory possible.
+- Measured on this machine: `small` into a fresh directory — 463.7 MB, `model.bin` 483,546,902 bytes,
+  no `.part` left behind.
+
 ## 0.1.7
 
 Translation stops being a fixed 60-cue loop, and the recognition layer stops trusting whisper's own
