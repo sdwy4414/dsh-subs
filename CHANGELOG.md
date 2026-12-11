@@ -79,6 +79,17 @@ segment boundaries. Both changes came out of the same 30-minute commentary video
   cookie file is no longer touched.
 - A download reports what it actually got: `height` and `bestAvailable` come back with the result and
   the task card shows `1080p`, or `480p（该地址最高 480p，更高要大会员）` when the site is the limit.
+- Long material no longer dies on a fixed wall-clock limit. Extraction used `config.timeoutMs` (1800 s)
+  as a total deadline, which killed a 40-minute video at 22/53 with `text exceeded 1800s`; ASR needs over
+  an hour for that much audio. Extraction now gets a 6-hour ceiling plus an idle watchdog: the child is
+  killed only after 15 minutes with no output at all (`idleTimeoutMs`), which is the condition worth
+  catching. Both numbers are panel settings now — the old error told you to raise `config.timeoutMs`
+  while nothing in the UI could.
+- Resuming is now the normal path for an interrupted extraction: the rerun logs `从第 86 块继续（共 155 块）`
+  and reuses `asr.chunks.json` for the blocks already decoded.
+- OpenCV reads frames through `np.fromfile` + `imdecode`. `cv2.imread` cannot open a non-ASCII path on
+  Windows: every Chinese-titled video logged `imread_('…'): can't open/read file` and the hard-subtitle
+  probe came back `0/0`, silently degrading the whole run to ASR-only.
 - `scripts/regress.py`: 66 assertions in 0.4 s over timestamps, band parsing, VAD block maths, repeats,
   interjections and `keep_segment`.
 - `scripts/audit.py`: measures missed speech against Silero VAD and classifies every gap by

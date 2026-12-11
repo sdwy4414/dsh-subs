@@ -28,6 +28,21 @@ def run(cmd, timeout=3600, env=None):
     return p
 
 
+def imread_any(path):
+    """cv2.imread 在 Windows 上读不了非 ASCII 路径：文件明明在，它返回 None，
+    日志里只有一句 can't open/read file。中文片名因此整条 OCR 走空。
+    改成 np.fromfile + imdecode，路径是中文也照读。"""
+    try:
+        import cv2
+        import numpy as np
+        buf = np.fromfile(str(path), dtype=np.uint8)
+        if buf.size == 0:
+            return None
+        return cv2.imdecode(buf, cv2.IMREAD_COLOR)
+    except Exception:
+        return None
+
+
 # ---------------- 字幕带自动检测 ----------------
 def detect_band(subs, video: Path, out_tmp: Path, samples=6):
     """抽若干帧做一次文字检测，按 y 位置加权聚类，找出字幕带所在高度。"""
@@ -45,7 +60,7 @@ def detect_band(subs, video: Path, out_tmp: Path, samples=6):
         subs.run([subs.ffmpeg_exe({}), "-hide_banner", "-loglevel", "error", "-y",
                   "-ss", "%.2f" % at, "-i", str(video), "-frames:v", "1",
                   "-vf", "scale=960:-2", "-q:v", "2", str(shot)])
-        img = cv2.imread(str(shot))
+        img = imread_any(shot)
         shot.unlink(missing_ok=True)
         if img is None:
             continue

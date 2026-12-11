@@ -1065,7 +1065,7 @@ def do_ocr(video: Path, od: Path, cfg, lang, interval, crop, start, end, min_sco
                 eng = make_engine(name, cfg)
                 got = []
                 for i in probe_idx:
-                    img = cv2.imread(str(frames[i]))
+                    img = extras.imread_any(frames[i])
                     if img is None:
                         continue
                     txt, sc = eng(img)
@@ -1093,7 +1093,7 @@ def do_ocr(video: Path, od: Path, cfg, lang, interval, crop, start, end, min_sco
     items = []
     progress("ocr", 0, len(frames), {"lang": lang, "engine": eng.name})
     for i, f in enumerate(frames):
-        img = cv2.imread(str(f))
+        img = extras.imread_any(f)
         if img is None:
             continue
         txt, sc = eng(img)
@@ -1152,7 +1152,7 @@ def do_strip(video: Path, od: Path, cfg, t_from, t_to, max_strips, step, band):
         run([ffmpeg_exe(cfg), "-hide_banner", "-loglevel", "error", "-y", "-ss", str(t),
              "-i", str(video), "-frames:v", "1",
              "-vf", "crop=iw:ih*%.4f:0:ih*%.4f,scale=960:-2" % (y1 - y0, y0), "-q:v", "2", str(out)])
-        img = cv2.imread(str(out))
+        img = extras.imread_any(out)
         if img is None:
             continue
         tiles.append((t, img))
@@ -1310,7 +1310,7 @@ def probe_hard_sub(video: Path, od: Path, cfg, lang, crop, samples=8):
         frame = tmp / ("f%02d.png" % i)
         run([ffmpeg_exe(cfg), "-hide_banner", "-loglevel", "error", "-y",
              "-ss", "%.2f" % t, "-i", str(video), "-frames:v", "1", str(frame)])
-        img = cv2.imread(str(frame)) if frame.exists() else None
+        img = extras.imread_any(frame) if frame.exists() else None
         if img is None:
             continue
         total += 1
