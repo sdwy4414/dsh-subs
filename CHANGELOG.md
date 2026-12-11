@@ -69,6 +69,16 @@ segment boundaries. Both changes came out of the same 30-minute commentary video
   coverage over 67 s of speech and triggered a 448 s no-VAD retry that found nothing.
 - `resplit_long_cues` also runs when the long-cue heuristic fires; `parse_band` and the new thresholds all
   reach Python through `buildArgs`, which the 0.1.5 `--no-vad` bug showed is easy to forget.
+- Download quality is negotiated instead of assumed. Bilibili returns a different format list per
+  identity: on the same video a logged-in non-premium account is offered 852×480 while a guest is
+  offered 1920×1080, so a cookie that "works" silently capped downloads at 480p. The fetcher now probes
+  the selected height with the login and anonymously and uses whichever is higher, logging the decision
+  (`登录态最高 480p、匿名 1080p，改用匿名下载`).
+- `--cookies` gets a writable copy under `<outdir>\.tmp\cookies.txt`. yt-dlp rewrites the jar on exit,
+  and the original path raised `PermissionError` after the download had already finished. The user's
+  cookie file is no longer touched.
+- A download reports what it actually got: `height` and `bestAvailable` come back with the result and
+  the task card shows `1080p`, or `480p（该地址最高 480p，更高要大会员）` when the site is the limit.
 - `scripts/regress.py`: 66 assertions in 0.4 s over timestamps, band parsing, VAD block maths, repeats,
   interjections and `keep_segment`.
 - `scripts/audit.py`: measures missed speech against Silero VAD and classifies every gap by

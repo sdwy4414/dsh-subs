@@ -228,6 +228,21 @@ def _ytdlp(cfg):
                        "或用本插件的解释器装：python -m pip install yt-dlp；也可用 config.ytdlpPath 指定路径。")
 
 
+def _video_height(ff, video):
+    """下载完立刻量一下真实高度：清晰度掉了要能当场说出来，而不是等用户看画面。"""
+    if not ff or not video:
+        return None
+    try:
+        p = subprocess.run([str(ff), "-hide_banner", "-i", str(video)], capture_output=True,
+                           text=True, encoding="utf-8", errors="replace", timeout=120)
+        m = re.search(r"\b(\d{2,5})x(\d{2,5})\b", p.stderr or "")
+        if m:
+            return int(m.group(2))
+    except Exception:
+        return None
+    return None
+
+
 def do_fetch(url: str, outdir: Path, subs_langs="zh-Hans,zh-CN,ai-zh,zh,en", cfg=None,
              cookies=None, max_height=1080, proxy=None):
     """B 站优先：先试 CC 字幕（有就 0 成本），再退回本地转写。带断点续传。"""
@@ -257,19 +272,12 @@ def do_fetch(url: str, outdir: Path, subs_langs="zh-Hans,zh-CN,ai-zh,zh,en", cfg
     tmpdir.mkdir(parents=True, exist_ok=True)
     h = int(max_height or 1080)
     fmt = "bv*[height<=%d]+ba/b[height<=%d]/b" % (h, h)
-    cmd = list(exe) + ["-c", "--no-playlist", "-f", fmt, "--merge-output-format", "mp4",
+    base = list(exe) + ["-c", "--no-playlist", "--merge-output-format", "mp4",
                         "-P", "temp:" + str(tmpdir),
-           "--write-subs", "--write-auto-subs", "--sub-langs", subs_langs,
-           "--convert-subs", "srt", "-o", tmpl]
-    browser = cfg.get("cookiesBrowser")
-    if browser:
-        cmd += ["--cookies-from-browser", str(browser)]
-    elif cookies:
-        cmd += ["--cookies", str(cookies)]
-    if proxy:
-        cmd += ["--proxy", str(proxy)]
+                        "--write-subs", "--write-auto-subs", "--sub-langs", subs_langs,
+                        "--convert-subs", "srt", "-o", tmpl]
     if "bilibili" in url or "b23.tv" in url:
-        cmd += ["--referer", "https://www.bilibili.com/"]
+        base += ["--referer", "https://www.bilibili.com/"]
     # yt-dlp 合并音视频要用 ffmpeg；插件自带的那个二进制不在 PATH 上，得显式告诉它
     ff = cfg.get("ffmpegPath")
     if not ff:
@@ -279,40 +287,89 @@ def do_fetch(url: str, outdir: Path, subs_langs="zh-Hans,zh-CN,ai-zh,zh,en", cfg
         except Exception:
             ff = None
     if ff:
-        cmd += ["--ffmpeg-location", str(ff)]  # 直接指到可执行文件，老版本只认目录会静默跳过合并
-    cmd.append(url)
+        base += ["--ffmpeg-location", str(ff)]  # 直接指到可执行文件，老版本只认目录会静默跳过合并
+
+    # --cookies 会让 yt-dlp 退出时把 jar 写回原文件；那个路径常被 ACL 或杀软挡住，
+    # 于是下载已经完成、进程却在收尾时抛 PermissionError，整个任务记成失败。
+    # 改成喂一份可写的副本，原文件一个字节都不碰。
+    cookie_args = []
+    browser = cfg.get("cookiesBrowser")
+    if browser:
+        cookie_args = ["--cookies-from-browser", str(browser)]
+    elif cookies:
+        src = Path(str(cookies))
+        if src.exists():
+            try:
+                staged = tmpdir / "cookies.txt"
+                if (not staged.exists()) or staged.stat().st_mtime < src.stat().st_mtime:
+                    shutil.copyfile(src, staged)
+                cookie_args = ["--cookies", str(staged)]
+            except Exception as exc:
+                log("[fetch] cookie 暂存失败，退回用原文件:", exc)
+                cookie_args = ["--cookies", str(src)]
+        else:
+            log("[fetch] cookie 文件不存在，按匿名下载:", str(cookies))
+    if proxy:
+        base += ["--proxy", str(proxy)]
+
     # 沙箱里 %TEMP% 不可写，把三个临时目录变量都指到下载目录旁边
     child_env = dict(os.environ)
     child_env.update({"TEMP": str(tmpdir), "TMP": str(tmpdir), "TMPDIR": str(tmpdir)})
-    log("[fetch] yt-dlp:", " ".join(exe), "| height<=", h)
+
+    def picked_height(extra):
+        """按当前 -f 规则实际会选中多少高度；探不出来就是 0。"""
+        args = list(extra) + ["--simulate", "-f", fmt, "--print", "%(height)s", url]
+        try:
+            p = run(args, timeout=300, env=child_env)
+        except Exception:
+            return 0
+        for line in reversed((p.stdout or "").splitlines()):
+            line = line.strip()
+            if line.isdigit():
+                return int(line)
+        return 0
+
+    # B 站给的是"这个身份能看什么"的清单：非大会员登录后常常只给到 480p，
+    # 同一部片匿名反而能拿 1080p。登录态和匿名各探一次，谁高用谁。
+    h_cookie = picked_height(base + cookie_args) if cookie_args else 0
+    h_anon = picked_height(base)
+    if cookie_args and h_cookie < h_anon:
+        log("[fetch] 登录态最高 %sp、匿名 %sp，改用匿名下载（该账号大概不是大会员）" % (h_cookie, h_anon))
+        cookie_args = []
+    elif cookie_args:
+        log("[fetch] 登录态 %sp / 匿名 %sp，用登录态" % (h_cookie, h_anon))
+    best_available = max(h_cookie, h_anon, 0)
+    cmd = base + cookie_args
+    log("[fetch] yt-dlp:", " ".join(exe), "| height<=", h,
+        "| cookies:", "yes" if cookie_args else "no")
     try:
-        run(cmd, timeout=10800, env=child_env)
+        run(cmd + [url], timeout=10800, env=child_env)
     except RuntimeError as exc:
         msg = str(exc)
-        if ("cookie" in msg.lower()) and (cfg.get("cookiesBrowser") or cookies):
+        if ("cookie" in msg.lower()) and cookie_args:
             # 浏览器正在运行会锁住 cookie 库；退回匿名下载，至少把片子拿到
             log("[fetch] cookie 读取失败，改走匿名下载:", msg.splitlines()[-1][:160])
-            bare = [c for c in cmd if c not in ("--cookies-from-browser",)]
-            cleaned = []
-            skip = False
-            for c in cmd:
-                if skip:
-                    skip = False
-                    continue
-                if c in ("--cookies-from-browser", "--cookies"):
-                    skip = True
-                    continue
-                cleaned.append(c)
-            run(cleaned, timeout=10800, env=child_env)
+            run(list(base) + [url], timeout=10800, env=child_env)
         else:
             raise
     vids = sorted(outdir.glob("*.mp4"), key=lambda p: p.stat().st_mtime, reverse=True)
     srts = sorted(outdir.glob("*.srt"), key=lambda p: p.stat().st_mtime, reverse=True)
+    video = vids[0] if vids else None
+    got_height = _video_height(ff, video) if video else None
+    note = "有 subtitle 就直接用，不用转写；没有就退回 ASR/OCR。"
+    if got_height and best_available and got_height < min(h, best_available):
+        note = ("这部片能拿到的最高是 %sp，实际下到 %sp（%s）。"
+                % (best_available, got_height, note))
+    elif got_height and best_available and best_available < h and got_height <= best_available:
+        note = ("该地址最高只给到 %sp（更高清晰度要大会员），已按 %sp 下载；%s"
+                % (best_available, got_height, note))
     return {"status": "applied",
-            "video": str(vids[0]) if vids else None,
+            "video": str(video) if video else None,
             "subtitle": str(srts[0]) if srts else None,
+            "height": got_height,
+            "bestAvailable": best_available or None,
             "ytdlp": " ".join(exe),
-            "note": "有 subtitle 就直接用，不用转写；没有就退回 ASR/OCR。"}
+            "note": note}
 
 
 # ---------------- 实时字幕（可选，需要 soundcard） ----------------
