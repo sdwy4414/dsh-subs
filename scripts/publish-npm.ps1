@@ -48,6 +48,9 @@ if ($old -match '"npm"') { "entry already carries npm; nothing to patch"; return
 
 $new = $old -replace '("repo": "https://github.com/sdwy4414/dsh-subs",)', ('$1' + "`n    `"npm`": `"dsh-subs`",`n    `"version`": `"$Version`",")
 $text = $text.Replace($old, $new)
+# 一次注册只该动一条：顺手把"两个对象挤在同一行"这类格式事故修平，
+# 否则审核看到的是 +13/-0 里夹着一行被改写的邻居。
+$text = $text.Replace("  },  {", "  },`n  {")
 
 $json = $text | ConvertFrom-Json
 $entry = $json | Where-Object { $_.id -eq 'dsh-subs' }
