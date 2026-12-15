@@ -232,6 +232,11 @@ def plan_hard_style(subs, video: Path, cues, cfg=None):
     }
 
 
+def _ass_escape(s):
+    """字幕正文里出现花括号会被 libass 当成样式覆盖指令（{...}），整句被吃掉。转义成字面量。"""
+    return str(s).replace("{", "\\{").replace("}", "\\}")
+
+
 def build_hard_ass(cues, plan, bilingual=False, font="Microsoft YaHei"):
     def ts(t):
         cs = int(round((t - int(t)) * 100))
@@ -255,7 +260,7 @@ def build_hard_ass(cues, plan, bilingual=False, font="Microsoft YaHei"):
             continue
         # 双语字幕默认只烧译文：两行叠起来会占掉画面五分之一
         body = parts if bilingual else [parts[-1]]
-        rows.append("Dialogue: 0,%s,%s,Default,,0,0,0,,%s" % (ts(s), ts(e), "\\N".join(body)))
+        rows.append("Dialogue: 0,%s,%s,Default,,0,0,0,,%s" % (ts(s), ts(e), _ass_escape("\\N".join(body))))
     return head + "\n".join(rows) + "\n"
 
 
