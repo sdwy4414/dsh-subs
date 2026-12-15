@@ -1,5 +1,22 @@
 # Changelog
 
+## 0.1.12
+
+Compatibility and small defects found while checking the plugin on DSH 0.3.0-rc.2.
+
+- Remote panels work again. DSH 0.3 authenticates webserver routes and hands the admitted peer to the
+  handler as a third argument; the plugin's eight routes only accepted loopback sockets, so a logged-in
+  remote GUI got 403 from `/api/dsh-subs/*`. A request with an authenticated peer is now admitted in
+  addition to loopback (0.2.x has no peer, so its loopback check is unchanged).
+- `hardFontRatio` has one default again: 0.030. 0.1.11 shipped 0.034 in `config.js` / the server settings
+  while `extras.py` and the panel fallback used 0.030, so the same burn came out at a different size
+  depending on whether the option reached Python.
+- Subtitle text containing `{` or `}` is escaped before it becomes an ASS dialogue line. Libass treats
+  `{...}` as an override block, so a cue with braces was silently eaten when burned in.
+- Checked under 0.3.0-rc.2: services `agents`, `sessionController`, `workspaceRegistry` and the
+  `sessionController.create({workspaceId, agentPreset})` signature are unchanged; all 19 JS files pass
+  `--check`; the Python regression stays at 66/66.
+
 ## 0.1.11
 
 Hard-burned subtitles were unusable: on a 1920×1080 video the text came out around 90 px tall and, with
